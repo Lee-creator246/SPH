@@ -276,6 +276,9 @@ class Coffee:
         self.min_idle = min_idle
         self.done = 0
         self.top_stage = False
+        self.idle: int | None = None
+        self.unit_cost: int = max(20, min_idle) if mode == 'daily' else max(2, min_idle)
+        self._planned = False
 
     @property
     def spare(self) -> int:
@@ -311,10 +314,18 @@ class Coffee:
             idle = twice(game, balance(300, 'cafe_levels'))
             if idle is None:
                 raise Stuck('没读清楚空闲行程，没有开局')
+            self.idle = idle
+            self.unit_cost = cost
             if idle < cost:
                 raise Skip(f'空闲行程 {idle}，不够一局')
             if cost > self.spare:
                 raise Skip(f'这一局要花 {cost} 空闲行程，超过了设置的上限')
+            if not self._planned:
+                self._planned = True
+                can_do = min(self.rounds - self.done, min(idle, self.spare) // cost)
+                if self.mode == 'daily':
+                    self.rounds = self.done + can_do
+                game.ctx.note(f'空闲行程 {idle}，每局消耗 {cost}，本次计划做 {can_do} 局')
         game.press_word('^开始制作$', START, lambda p: pages.recognize(p) != 'cafe_levels', '开始制作', seconds=10.)
 
     # ---- 做 ----
@@ -430,6 +441,7 @@ class Coffee:
                         game.pending.pop('leisure', None)
                         raise Stuck(f'点了领取，但空闲行程仍为 {idle}，未见扣除')
                 game.paid('leisure')
+                self.idle = after if after is not None else max(0, idle - sure.cost)
                 return
             if now == 'gained':
                 try:
@@ -448,8 +460,13 @@ class Coffee:
         failures = 0
         while True:
             if now == 'cafe_receipt':
-                need = 20 if self.mode == 'daily' else 2
-                more = self.done < self.rounds and (not self.claiming or self.spare >= need)
+                need = self.unit_cost if self.mode == 'daily' else max(2, self.min_idle)
+                if self.claiming:
+                    seen_idle = balance(300, 'cafe_receipt')(game.look())
+                    if seen_idle is not None:
+                        self.idle = seen_idle
+                enough_idle = self.idle is None or self.idle >= need
+                more = self.done < self.rounds and (not self.claiming or (self.spare >= need and enough_idle))
                 if more and game.wait(lambda p: p.one('^重新挑战$', pages.RIGHT), 1.5):
                     game.press_word('^重新挑战$', pages.RIGHT, lambda p: pages.recognize(p) != 'cafe_receipt', '重新挑战', seconds=10.)
                     now = game.wait_page((*INSIDE, 'cafe_receipt'), 10.) or game.where()[0]
@@ -457,7 +474,8 @@ class Coffee:
                     game.press_word('^退出$', pages.LEFT, lambda p: pages.recognize(p) == 'cafe_levels', '回到咖啡菜单', seconds=10.)
                     now = 'cafe_levels'
             if now == 'cafe_levels':
-                if self.done >= self.rounds or self.claiming and self.spare < 2:
+                need = self.unit_cost if self.mode == 'daily' else max(2, self.min_idle)
+                if self.done >= self.rounds or self.claiming and (self.spare < need or (self.idle is not None and self.idle < need)):
                     break
                 try:
                     self.start()

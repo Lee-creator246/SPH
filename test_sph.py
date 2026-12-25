@@ -1343,6 +1343,16 @@ class CoffeeTests(unittest.TestCase):
         self.assertEqual(coffee.read_bill(page(*base, word('消耗:', 780, 623), word('50', 840, 623, 30), word('5/5', 638, 401))),
                          coffee.Bill(5, 5, 50))
 
+    def test_plans_rounds_upfront_from_idle_and_exits_without_extra_round(self):
+        # 现有空闲行程 35，预算 100，设了 5 局日常（每局 20）：应提前算好只做 1 局，领完剩 15 直接退出，不再点「重新挑战」
+        world = CoffeeWorld(idle=35, start='levels')
+        game = play(world)
+        with unittest.mock.patch.object(coffee.Coffee, 'make', lambda s: setattr(world, 'now', 'bill')):
+            summary = coffee.run(game, {'mode': 'daily', 'claim': True, 'rounds': 5, 'budget': 100})
+        self.assertEqual(summary, '做了 1 局，花了 20 空闲行程')
+        self.assertEqual(world.idle, 15)
+        self.assertTrue(any('本次计划做 1 局' in n for n in game.ctx.notes))
+
 
 class TasterTests(unittest.TestCase):
     """步骤图来自 sp-auto-coffee 自带的模板。"""
