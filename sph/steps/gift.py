@@ -550,10 +550,16 @@ class Giver:
             raise Stuck(f'送了「{item}」以后，没读到今天还能送几份')
         after_left, after_shared = after[1]
         left_delta, shared_delta = left - after_left, shared - after_shared
-        if shared_delta != count or not (0 < left_delta <= count):        # 不算送成，这样不会自动再送一次
+        valid_bounds = (0 <= shared_delta <= count) and (0 <= left_delta <= count)
+        matched = (
+            shared_delta == count
+            or left_delta == count
+            or (how == '默契度涨了' and (shared_delta > 0 or left_delta > 0))
+        )
+        if not (valid_bounds and matched):        # 不算送成，这样不会自动再送一次
             raise Stuck(f'送「{item}」后，今天的份数从 {left}（合计 {shared}）变成 {after_left}（合计 {after_shared}），对不上，先停下')
-        if left_delta != count:
-            self.note(f'{name}：合计份数已准确扣减 {count}（{shared}→{after_shared}），单人显示 {left}→{after_left}，按合计确认送成')
+        if (left_delta, shared_delta) != (count, count):
+            self.note(f'{name}：送出 {count} 份后合计 {shared}→{after_shared}、单人 {left}→{after_left}（含心情加成或不计次），确认送成')
         game.paid('gifts', count)
         self.sent += count
         self.shared = after_shared
@@ -562,34 +568,50 @@ class Giver:
         return count
 
     def need(self) -> int:
-        """按设定还要给这个人送几份。"""
+        """按设定还要给这个人送几份。优先看「今日可赠送」（合计剩余），再看个人剩余（含 (+N) 额外额度）。"""
         got = self.settled(quota)
         if got is None:
             raise Stuck('没读到今天还能送几份')
         left, self.shared = got[1]
+        if self.shared <= 0:
+            return 0
+        if self.each >= EACH:
+            return min(left, self.shared)
         return max(0, min(self.each - max(0, EACH - left), left, self.shared))
 
     def give(self, name: str) -> None:
-        """有就先送；还差几份就去买几个，回来接着送。"""
+        """有就先送；还差几份就去买几个，回来接着送；送完若触发心情 (+1) 额外额度且总次数未满，最多补送 1 轮。"""
         self.got.clear()
         if not self.open_bag(name):
             return
-        need = self.hand_over(name, self.need())
-        if not need or not self.restock(name, need):
-            return
-        # 退出商店后人物仍站在该同谋面前，直接对话；若面前没有「对话」再回侧写重开
-        reopened = False
-        if self.game.wait(lambda p: pages.recognize(p) == 'gift_visitor' or '对话' in self.prompts(p), 2.):
-            try:
-                self.talk(name)
-                reopened = True
-            except Stuck:
+        for bonus_pass in range(2):
+            want = self.need()
+            if not want:
+                return
+            need = self.hand_over(name, want)
+            if need:
+                if not self.restock(name, need):
+                    return
+                # 退出商店后人物仍站在该同谋面前，直接对话；若面前没有「对话」再回侧写重开
                 reopened = False
-        if not reopened and not self.open_bag(name):
-            raise NeedUser(f'给 {name} 买好了礼物，但没能再打开赠礼页，先停下')
-        self.hand_over(name, min(need, self.need()))
-        if self.got.total():
-            raise NeedUser(f'给 {name} 买的 {self.got.total()} 个礼物没送出去，先停下，礼物还在背包里')
+                if self.game.wait(lambda p: pages.recognize(p) == 'gift_visitor' or '对话' in self.prompts(p), 2.):
+                    try:
+                        self.talk(name)
+                        reopened = True
+                    except Stuck:
+                        reopened = False
+                if not reopened and not self.open_bag(name):
+                    raise NeedUser(f'给 {name} 买好了礼物，但没能再打开赠礼页，先停下')
+                need = self.hand_over(name, min(need, self.need()))
+                if self.got.total():
+                    raise NeedUser(f'给 {name} 买的 {self.got.total()} 个礼物没送出去，先停下，礼物还在背包里')
+                if need:
+                    return
+            if bonus_pass > 0 or self.each < EACH or not self.shared or pages.recognize(self.game.look()) != 'gift_bag':
+                return
+            if self.bond_full(self.game.look()) or self.need() <= 0:
+                return
+            self.note(f'{name} 触发额外赠礼额度，继续赠送')
 
     def hand_over(self, name: str, need: int) -> int:
         """在赠礼页上送，直到份数够了或者没有合适的。返回还差几份。"""

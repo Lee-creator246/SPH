@@ -681,6 +681,60 @@ class EngineWatchdogAndPolicyTest(unittest.TestCase):
         self.assertEqual(self.prog.status('estate'), RecordStatus.DONE)
         self.assertEqual(self.prog.status('rewards'), RecordStatus.DONE)
 
+    def test_survey_done_items_mark_ok_and_record_progress_without_running(self):
+        trace = []
+        events = []
+        box = RecordingToolbox(
+            trace,
+            survey=StepResult(
+                Status.OK,
+                '体力 120/240 · 空闲行程 7/300 · 已完成：领取日常奖励、希尔伯特旅馆 · 跳过：咖啡工坊',
+                data={
+                    'stamina': 120,
+                    'vouchers': 7,
+                    'skip': {'coffee': '空闲行程 7 点，不足一局 20 点'},
+                    'done': {
+                        'rewards': '今天活跃度已满 100 且每日奖励已领完',
+                        'hotel': '本周旅馆积分 3000/3000 且每周报酬已领完',
+                    },
+                },
+            ),
+            coffee=StepResult(Status.SKIPPED, '资源盘点：空闲行程 7 点，不足一局 20 点，今天不做'),
+        )
+        out = Engine(box, self.prog, events.append).run(
+            make_cfg(('launch', 'survey', 'coffee', 'rewards', 'hotel'))
+        )
+        self.assertEqual(out.status, Status.OK)
+        # 资源不足仍为 SKIPPED，不记为已完成
+        self.assertEqual(out.results['coffee'].status, Status.SKIPPED)
+        self.assertNotEqual(self.prog.status('coffee'), RecordStatus.DONE)
+        self.assertFalse(self.prog.should_skip('coffee')[0])
+        # survey 判定已完成的直接标 Status.OK 并写入 progress，且不执行 runner
+        self.assertEqual(out.results['rewards'].status, Status.OK)
+        self.assertIn('100', out.results['rewards'].message)
+        self.assertEqual(out.results['hotel'].status, Status.OK)
+        self.assertIn('3000/3000', out.results['hotel'].message)
+        self.assertEqual(box.runners['rewards'].calls, 0)
+        self.assertEqual(box.runners['hotel'].calls, 0)
+        self.assertEqual(self.prog.status('rewards'), RecordStatus.DONE)
+        self.assertEqual(self.prog.status('hotel'), RecordStatus.DONE)
+        step_ends = {e.step: e.result.status for e in events if e.kind == 'step_end' and e.result is not None}
+        self.assertEqual(step_ends['rewards'], Status.OK)
+        self.assertEqual(step_ends['hotel'], Status.OK)
+
+        # force=True 时忽略 survey.done，强制重新跑
+        box2 = RecordingToolbox(
+            [],
+            survey=StepResult(
+                Status.OK,
+                '体力 120/240',
+                data={'skip': {}, 'done': {'rewards': '今天活跃度已满 100 且每日奖励已领完'}},
+            ),
+        )
+        out2 = Engine(box2, self.prog, lambda e: None).run(make_cfg(('launch', 'survey', 'rewards')), force=True)
+        self.assertEqual(out2.status, Status.OK)
+        self.assertEqual(box2.runners['rewards'].calls, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -196,16 +196,17 @@ def _dungeon_unit(name: str) -> int:
 
 
 def plan_today(stamina_now: int | None, vouchers: int | None, weekly_done: int, weekday: int,
-               items, activity=None, *, hotel_done: bool = False) -> tuple[list[str], dict[str, str]]:
+               items, activity=None, *, hotel_done: bool = False) -> tuple[list[str], dict[str, str], dict[str, str]]:
     """资源盘点之后，按设置算出今天各步骤大概做多少。
 
     items：按队列顺序的 (步骤 id, 是否勾选, 参数)。activity：盘点看到的（sph.steps.survey.Found），活跃度
-    没读到时是 None。返回（给人看的几行说明，{要跳过的步骤: 原因}）。
+    没读到时是 None。返回（给人看的几行说明，{要跳过的步骤: 原因}，{已完成的步骤: 原因}）。
     这里只做“够不够一份”的判断，真正领奖时各步骤还会按游戏里的数字再核对一次。
     """
     from .catalog import defaults
     lines: list[str] = []
     skip: dict[str, str] = {}
+    done: dict[str, str] = {}
     idle = vouchers
     spend_energy = spend_idle = 0     # 按计划今天会花的体力、空闲行程
     on = {step_id: dict(params) for step_id, enabled, params in items if enabled}
@@ -273,15 +274,15 @@ def plan_today(stamina_now: int | None, vouchers: int | None, weekly_done: int, 
                 idle -= min(p['budget'], idle)
     if activity is not None and 'rewards' in on:
         if activity.score is not None and activity.score >= ACTIVITY_GOAL and getattr(activity, 'roam_claimed', False):
-            skip['rewards'] = '今天活跃度已满 100 且每日奖励已领完'
-            lines.append(f'活跃：现在 {activity.score}，每日奖励已全部领完，今天跳过「领取日常奖励」')
+            done['rewards'] = '今天活跃度已满 100 且每日奖励已领完'
+            lines.append(f'活跃：现在 {activity.score}，每日奖励已全部领完，记为已完成「领取日常奖励」')
         else:
             lines.append(_activity_line(activity, spend_energy, spend_idle, 'estate' in on,
                                         {**defaults('rewards'), **on['rewards']}, idle))
     if hotel_done and 'hotel' in on and os.environ.get('SPH_HOTEL_ANYWAY') != '1':
-        skip['hotel'] = '本周旅馆积分 3000/3000 且每周报酬已领完'
-        lines.append('旅馆：本周积分 3000/3000 且每周报酬已领完，本周跳过')
-    return lines, skip
+        done['hotel'] = '本周旅馆积分 3000/3000 且每周报酬已领完'
+        lines.append('旅馆：本周积分 3000/3000 且每周报酬已领完，记为已完成')
+    return lines, skip, done
 
 
 ACTIVITY_GOAL = 100

@@ -323,9 +323,12 @@ class Launch:
             already = bool(self.desk.game())
             if already:
                 self.game.hwnd = self.desk.game()
-                self.game.show(only_minimized=True)
+                self.game.show()
             else:
                 self.through_launcher()
+                if hwnd := self.desk.game():
+                    self.game.hwnd = hwnd
+                    self.game.show()
             self.clicked.clear()
             if self.into_world(already):
                 return '游戏已经开着，在大世界' if already else '已进入大世界'

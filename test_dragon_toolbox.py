@@ -21,6 +21,7 @@ class BoxTest(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(paths, 'STATE', self.root / 'state'))
         self.enterContext(patch.object(evidence, 'FAIL', self.root / 'fail'))
+        self.bring_front = self.enterContext(patch('sph.game.window.bring_front', return_value=True))
 
     def box(self, world, env=Env()):
         box = toolbox.RealToolbox(env, lambda ctx, **how: play(world, ctx))
@@ -96,6 +97,39 @@ class Settings(BoxTest):
             box.release()
             return '松开' if ('w', False) in game.hands.port.log else '还按着'
         self.assertEqual(self.work(box, 'estate', hold).run(RunContext(), {}).message, '松开')
+
+    def test_starting_step_or_go_home_or_launch_brings_game_to_front(self):
+        from sph.steps import launch as launch_step
+
+        box = self.box(Fake('world', {'world': WORLD}, {}))
+        self.bring_front.reset_mock()
+        self.assertEqual(box.step('estate', lambda game, params: '好了').run(RunContext(), {}).status, Status.OK)
+        self.bring_front.assert_called_with(1)
+
+        self.bring_front.reset_mock()
+        self.assertEqual(box.world.go_home(RunContext()).status, Status.OK)
+        self.bring_front.assert_called_with(1)
+
+        # launch 在游戏已开着或经启动器打开后都会把游戏切到前台（不限最小化）
+        for already in (True, False):
+            with self.subTest(already=already):
+                game = play(Fake('world', {'world': WORLD}, {}))
+                calls = []
+                game.show = lambda only_minimized=False: calls.append((game.hwnd, only_minimized))
+                desk_state = {'hwnd': 9 if already else 0}
+
+                class _Desk:
+                    def game(self): return desk_state['hwnd']
+                    def all_games(self): return [desk_state['hwnd']] if desk_state['hwnd'] else []
+                    def reachable(self, _h): return True
+                    def launcher(self): return 0
+                    def open_launcher(self): desk_state['hwnd'] = 9
+                    def view(self, _g):
+                        v = play(Fake('world', {'world': WORLD}, {}))
+                        return v
+
+                self.assertIn('大世界', launch_step.run(game, desk=_Desk()))
+                self.assertEqual(calls, [(9, False)])
 
 
 class Retry(BoxTest):
@@ -239,7 +273,22 @@ class SurveyStep(BoxTest):
         self.assertEqual(done.status, Status.OK)
         self.assertEqual((done.data['stamina'], done.data['vouchers']), (120, 7))
         self.assertIn('coffee', done.data['skip'])
+        self.assertEqual(done.data['done'], {})
         self.assertEqual((account.seen('stamina')[0], account.weekly_done(), account.hotel_points()), (120, 2, 2000))
+
+    def test_already_completed_items_go_to_survey_done_not_skip(self):
+        box = self.box(Fake('world', {'world': WORLD}, {}))
+        box.account().set_hotel_points(stamina.HOTEL_LIMIT)
+        box.account().set_hotel_claimed()
+        found = Found(energy=120, idle=40, score=120, roam_claimed=True)
+        with patch.object(toolbox.survey, 'look_over', return_value=found):
+            res = box.runners['survey'].run(RunContext(), {})
+        self.assertEqual(res.status, Status.OK)
+        self.assertIn('rewards', res.data['done'])
+        self.assertIn('hotel', res.data['done'])
+        self.assertNotIn('rewards', res.data['skip'])
+        self.assertNotIn('hotel', res.data['skip'])
+        self.assertIn('已完成：', res.message)
 
     def test_planned_skip_reaches_the_step(self):
         done, _, _, ctx = self.look(Found(energy=120, idle=7))

@@ -336,6 +336,25 @@ class Engine:
                         self._emit(Event('step_end', item.id, res.message, n, total, res))
                         continue
 
+                # 资源盘点已确认该步骤本身已完成（如活跃 100 且日常奖励已领完、旅馆 3000 且周报酬已领完）：
+                # 直接按「已完成」处理并写入进度，不标成「已跳过」
+                survey_data = ctx.today.get('survey')
+                survey_done = survey_data.get('done') if isinstance(survey_data, Mapping) else None
+                done_why = survey_done.get(item.id) if isinstance(survey_done, Mapping) else None
+                if isinstance(done_why, str) and done_why and not force:
+                    res = StepResult(Status.OK, f'资源盘点：{done_why}')
+                    results[item.id] = res
+                    late = self.progress is not None and game_day() != day
+                    if self.progress is not None and spec.remember and not late:
+                        try:
+                            self.progress.put(item.id, res)
+                        except OSError:
+                            pass
+                    if not late:
+                        ctx.today[item.id] = dict(res.data)
+                    self._emit(Event('step_end', item.id, res.message, n, total, res))
+                    continue
+
                 # R3: launch 自己进大世界；其余每一步开始前先回大世界
                 if item.id == 'launch':
                     ready = StepResult(Status.OK, '')

@@ -2322,13 +2322,57 @@ class GiftTests(unittest.TestCase):
         world = GiftWorld([('gold', GiftWorld.GOLD)] * 3)
 
         def shared_exact(w):
+            w.bag.clear()
             w.lefts['阿芙'], w.shared, w.chosen = 1, 6, None
             w.cheer = '阿芙默契度+1200'
             w.now = 'office'
 
         world.rules[('bag', '赠送')] = shared_exact
+        done = self.go(world, restock=False)
+        self.assertEqual((done.status, done.uncertain, done.message), (Status.OK, False, '送出 3 份；阿芙 的礼物不够'))
+
+    def test_uncounted_total_and_mood_bonus_extra_send(self):
+        # 1) 不计入总次数：送 3 份后单人 3->0，合计仅扣 2（9->7），仍确认送成
+        world = GiftWorld([('gold', GiftWorld.GOLD)] * 3)
+
+        def uncounted(w):
+            w.bag.clear()
+            w.lefts['阿芙'], w.shared, w.chosen = 0, 7, None
+            w.cheer = '阿芙默契度+1200'
+            w.now = 'office'
+
+        world.rules[('bag', '赠送')] = uncounted
         done = self.go(world)
-        self.assertEqual((done.status, done.uncertain, done.message), (Status.OK, False, '送出 3 份'))
+        self.assertEqual((done.status, done.uncertain, done.message, world.shared), (Status.OK, False, '送出 3 份', 7))
+
+        # 2) 送满 3 份后触发心情 (+1) 额外额度（显示 0/3(+1)，合计剩 6），在总次数 > 0 时继续补送第 4 份
+        world2 = GiftWorld([('gold', GiftWorld.GOLD)] * 4)
+        world2.bonus = 0
+        orig_bag = world2.screens['bag']
+
+        def bag_with_bonus(w):
+            words = orig_bag(w)
+            cur = w.lefts['阿芙']
+            return [word(f'{cur}/3(+{w.bonus})', 1200, 507, 80) if x.text.startswith(f'{cur}/3') else x for x in words]
+
+        world2.screens['bag'] = bag_with_bonus
+
+        def send_with_mood(w):
+            for _ in range(w.load):
+                w.bag.remove(w.piles()[w.chosen])
+            if w.lefts['阿芙'] > 0:
+                w.lefts['阿芙'] -= w.load
+                w.left -= w.load
+                w.bonus = 1  # 送完 3 份触发心情 +1
+            else:
+                w.bonus = max(0, w.bonus - w.load)
+            w.shared -= w.load
+            w.cheer, w.chosen = f'阿芙默契度+{400 * w.load}', None
+            w.now = 'office'
+
+        world2.rules[('bag', '赠送')] = send_with_mood
+        done2 = self.go(world2)
+        self.assertEqual((done2.status, done2.message, world2.shared, len(world2.bag)), (Status.OK, '送出 4 份', 5, 0))
 
 
 class HelperTests(unittest.TestCase):

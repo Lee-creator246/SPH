@@ -77,33 +77,38 @@ class PlanTodayTest(unittest.TestCase):
                 ('vine', False, {}), ('rewards', True, {})]
 
     def test_weekly_first_then_default_dungeon_and_coffee_skipped(self):
-        lines, skip = stamina.plan_today(102, 7, 2, 4, self.items({'weekly_name': '告别与焚毁'}))
+        lines, skip, done = stamina.plan_today(102, 7, 2, 4, self.items({'weekly_name': '告别与焚毁'}))
         self.assertEqual(skip, {'coffee': '空闲行程 7 点，不足一局 20 点'})
+        self.assertEqual(done, {})
         self.assertIn('清体力：体力 102 → 周本「告别与焚毁」1 次（60 点），资金筹集 30 点（单倍 1 次）', lines)
         self.assertIn('咖啡：空闲行程 7 点，不足一局 20 点，今天不开', lines)
 
     def test_double_first_then_single(self):
-        lines, skip = stamina.plan_today(218, 46, 3, 4, self.items())
+        lines, skip, done = stamina.plan_today(218, 46, 3, 4, self.items())
         self.assertEqual(skip, {})
+        self.assertEqual(done, {})
         self.assertIn('清体力：体力 218 → 周本本周已领满，资金筹集 210 点（双倍 3 次、单倍 1 次）', lines)
         self.assertIn('咖啡：空闲行程 46 点 → 最多 2 局（每局 20 点）', lines)
 
     def test_not_enough_for_one_run_skips_training(self):
-        lines, skip = stamina.plan_today(42, 30, 3, 4, self.items({'reserve': 20}))
+        lines, skip, done = stamina.plan_today(42, 30, 3, 4, self.items({'reserve': 20}))
         self.assertEqual(skip, {'training': '体力 42（保留 20），不够一份（30 点）'})
-        lines, skip = stamina.plan_today(55, 30, 0, 4, self.items())
+        self.assertEqual(done, {})
+        lines, skip, _ = stamina.plan_today(55, 30, 0, 4, self.items())
         self.assertNotIn('training', skip)            # 周本不够 60，但默认副本还能打 30
         self.assertIn('周本还能领 3 次，但体力不够 60', lines[0])
 
     def test_weekly_waits_for_its_weekday_and_unchecked_steps_are_ignored(self):
-        lines, skip = stamina.plan_today(120, 3, 0, 2, self.items({'weekly_from': 5}, coffee_on=False))
+        lines, skip, done = stamina.plan_today(120, 3, 0, 2, self.items({'weekly_from': 5}, coffee_on=False))
         self.assertEqual(skip, {})
+        self.assertEqual(done, {})
         self.assertIn('周本周五才开始', lines[0])
         self.assertFalse(any(line.startswith('咖啡') for line in lines))
 
     def test_coffee_without_claim_never_skips(self):
-        lines, skip = stamina.plan_today(120, 0, 0, 4, self.items(coffee={'claim': False}))
+        lines, skip, done = stamina.plan_today(120, 0, 0, 4, self.items(coffee={'claim': False}))
         self.assertNotIn('coffee', skip)
+        self.assertEqual(done, {})
         self.assertIn('咖啡：不领奖，不花空闲行程', lines)
 
 
@@ -123,7 +128,7 @@ class ActivityPlanTest(unittest.TestCase):
                 ('rewards', True, rewards or {})]
 
     def line(self, energy, idle, **kw):
-        lines, _ = stamina.plan_today(energy, idle, 3, 6, self.items(**kw), kw.pop('activity', None) or self.act())
+        lines, _, _ = stamina.plan_today(energy, idle, 3, 6, self.items(**kw), kw.pop('activity', None) or self.act())
         return [x for x in lines if x.startswith('活跃')][0]
 
     def test_today_like_2026_12_19_is_20_short(self):
@@ -149,43 +154,48 @@ class ActivityPlanTest(unittest.TestCase):
 
     def test_consumable_task_is_offered(self):
         act = Found(score=0, tasks=[Task('使用任意1个消耗品', 20, 0, 1), Task('登录游戏', 20, 1, 1)])
-        lines, _ = stamina.plan_today(90, 34, 3, 6, self.items(), act)
+        lines, _, _ = stamina.plan_today(90, 34, 3, 6, self.items(), act)
         self.assertIn('可在「领取日常奖励」里打开「用 1 个绿色消耗品」（+20）', lines[-1])
-        lines, _ = stamina.plan_today(90, 34, 3, 6, self.items(rewards={'consumable': True}), act)
+        lines, _, _ = stamina.plan_today(90, 34, 3, 6, self.items(rewards={'consumable': True}), act)
         self.assertIn('领奖时用 1 个绿色消耗品（+20）', lines[-1])
 
     def test_no_activity_line_without_reading_or_rewards_step(self):
-        lines, _ = stamina.plan_today(90, 34, 3, 6, self.items(), None)
+        lines, _, _ = stamina.plan_today(90, 34, 3, 6, self.items(), None)
         self.assertFalse(any(x.startswith('活跃') for x in lines))
         items = [i for i in self.items() if i[0] != 'rewards']
-        lines, _ = stamina.plan_today(90, 34, 3, 6, items, self.act())
+        lines, _, _ = stamina.plan_today(90, 34, 3, 6, items, self.act())
         self.assertFalse(any(x.startswith('活跃') for x in lines))
 
-    def test_claimed_full_activity_skips_rewards_and_claimed_hotel_skips_hotel(self):
+    def test_claimed_full_activity_marks_rewards_done_and_claimed_hotel_marks_hotel_done(self):
         import os
         from unittest import mock
 
         claimed = Found(score=120, roam_claimed=True)
         items = [*self.items(), ('hotel', True, {})]
-        lines, skip = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
-        self.assertIn('rewards', skip)
-        self.assertIn('100', skip['rewards'])
-        self.assertIn('hotel', skip)
-        self.assertIn('3000/3000', skip['hotel'])
-        self.assertTrue(any('跳过「领取日常奖励」' in x for x in lines))
-        self.assertTrue(any('本周跳过' in x for x in lines))
+        lines, skip, done = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
+        self.assertNotIn('rewards', skip)
+        self.assertNotIn('hotel', skip)
+        self.assertIn('rewards', done)
+        self.assertIn('100', done['rewards'])
+        self.assertIn('hotel', done)
+        self.assertIn('3000/3000', done['hotel'])
+        self.assertTrue(any('记为已完成「领取日常奖励」' in x for x in lines))
+        self.assertTrue(any('记为已完成' in x and '旅馆' in x for x in lines))
 
-        # 活跃 >= 100 但 5 档还没全领完时不跳过
+        # 活跃 >= 100 但 5 档还没全领完时不记完成也不跳过
         unclaimed = Found(score=120, roam_claimed=False)
-        _, skip2 = stamina.plan_today(120, 40, 3, 6, items, unclaimed, hotel_done=False)
+        _, skip2, done2 = stamina.plan_today(120, 40, 3, 6, items, unclaimed, hotel_done=False)
         self.assertNotIn('rewards', skip2)
         self.assertNotIn('hotel', skip2)
+        self.assertNotIn('rewards', done2)
+        self.assertNotIn('hotel', done2)
 
-        # SPH_HOTEL_ANYWAY=1 时不跳过旅馆
+        # SPH_HOTEL_ANYWAY=1 时不记旅馆完成
         with mock.patch.dict(os.environ, {'SPH_HOTEL_ANYWAY': '1'}):
-            _, skip3 = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
+            _, skip3, done3 = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
             self.assertNotIn('hotel', skip3)
-            self.assertIn('rewards', skip3)
+            self.assertNotIn('hotel', done3)
+            self.assertIn('rewards', done3)
 
 
 if __name__ == '__main__':

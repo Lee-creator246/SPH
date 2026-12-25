@@ -98,8 +98,11 @@ class World:
 
     def go_home(self, ctx: RunContext) -> StepResult:
         def work(game: Game, _params) -> str:
-            if not game.find():
+            hwnd = game.find()
+            if not hwnd:
                 raise NeedUser('游戏没有打开')
+            game.hwnd = hwnd
+            game.show()
             step = leaving.owner(game.where()[0])
             if step and step == self.upcoming:
                 return f'接着做没做完的{BY_ID[step].name}'
@@ -168,8 +171,12 @@ class RealToolbox:
 
     def step(self, id: str, work, cannot=lambda params: '') -> Kept:
         def filled(game: Game, params: Mapping[str, Any]):
-            if id != 'launch' and not game.find():
-                raise NeedUser('游戏没有打开')
+            if id != 'launch':
+                hwnd = game.find()
+                if not hwnd:
+                    raise NeedUser('游戏没有打开')
+                game.hwnd = hwnd
+                game.show()
             return work(game, self.settings(id, params))
         return Kept(filled, self.make, cannot, id)
 
@@ -246,17 +253,23 @@ class RealToolbox:
                 account.note(key, value)
         items = [(i.id, i.enabled and i.id not in game.ctx.today, i.params) for i in getattr(self.queue, 'items', ())]
         hotel_done = account.hotel_points() == stamina.HOTEL_LIMIT and account.hotel_claimed()
-        lines, skip = stamina.plan_today(found.energy, found.idle, account.weekly_done(), account.today(), items,
-                                         found if found.score is not None else None, hotel_done=hotel_done)
+        lines, skip, done = stamina.plan_today(found.energy, found.idle, account.weekly_done(), account.today(), items,
+                                               found if found.score is not None else None, hotel_done=hotel_done)
         for line in filter(None, (*lines, stamina.hotel_line(account.hotel_points()))):
             note('今日计划 · ' + line)
         if found.energy is None and found.idle is None:
             raise Stuck('体力和空闲行程都没读到，后面的步骤到时各自核对')
         text = ' · '.join((f'体力 {found.energy}/240' if found.energy is not None else '体力没读到',
                            f'空闲行程 {found.idle}/300' if found.idle is not None else '空闲行程没读到'))
+        if done:
+            text += ' · 已完成：' + '、'.join(BY_ID[k].name for k in done)
         if skip:
             text += ' · 跳过：' + '、'.join(BY_ID[k].name for k in skip)
-        return StepResult(Status.OK, text, data={'stamina': found.energy, 'vouchers': found.idle, 'skip': skip})
+        return StepResult(
+            Status.OK,
+            text,
+            data={'stamina': found.energy, 'vouchers': found.idle, 'skip': skip, 'done': done},
+        )
 
     def hotel(self, game: Game, params: Mapping[str, Any]) -> str:
         account = self.account()
