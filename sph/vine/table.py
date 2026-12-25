@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
+from typing import Sequence
 
 from ..reading import Box, Page, Word, closeup, line, number
 
@@ -70,9 +72,34 @@ def held_count(page: Page, shop: bool = True) -> tuple[int, int] | None:
     return got if got and got[0] <= got[1] else None
 
 
+def stable_digits(reads: Sequence[int | None], min_agree: int = 2) -> int | None:
+    """数字稳定读取：至少 min_agree 次读出相同数值，且不存在多组势均力敌的冲突读数。"""
+    valid = [r for r in reads if r is not None]
+    if len(valid) < min_agree:
+        return None
+    counts = Counter(valid).most_common(2)
+    best_val, best_cnt = counts[0]
+    if best_cnt < min_agree:
+        return None
+    if len(counts) > 1 and counts[1][1] >= best_cnt:
+        return None                         # 读数在两个数字间抖动，判不稳定
+    return best_val
+
+
+def verify_clue_delta(before: int | None, after: int | None, expected_price: int) -> bool:
+    """核对购前与购后线索差是否严格等于标价。"""
+    return before is not None and after is not None and expected_price > 0 and before - after == expected_price
+
+
 def reroll_price(page: Page) -> int | None:
     got = number(page, REROLL, r'^(\d)$')
-    return got[0] if got and got[0] else None
+    if not got or not got[0]:
+        return None
+    big = closeup(page, (REROLL[0] - 4, REROLL[1] - 4, REROLL[2] + 4, REROLL[3] + 4), 2.)
+    check = big.one(r'^(\d)$', (REROLL[0] - 4, REROLL[1] - 4, REROLL[2] + 4, REROLL[3] + 4))
+    if check is not None and int(check.text) != got[0]:
+        return None
+    return got[0]
 
 
 def lines(words: list[Word]) -> str:
@@ -100,7 +127,7 @@ def read_offers(page: Page) -> list[Offer]:
         if not price or not 2 <= price[0] <= 18:        # 没有 1 条线索的商品，读成 1 多半是漏了一位
             continue
         check = big.one(r'^(\d{1,2})$', (left + 245, top + 114, left + 275, top + 140))
-        if check and int(check.text) != price[0]:       # 放大图里读到的价格对不上，不列出来
+        if check is None or int(check.text) != price[0]:  # 放大图里读不到或对不上价格，整张作废不猜
             continue
         desc = lines(big.all('.', (left + 98, top + 28, left + 332, top + 112)))
         found.append(Offer(name, price[0], left + 285, top + 128, desc))

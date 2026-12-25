@@ -74,6 +74,18 @@ class Game:
         self.earlier: dict[str, int] = {}   # 今天早些时候这个任务已经花掉的
         self.on_spend: Callable[[], object] = lambda: None
         self.on_pause: list = []            # 用户点「暂停」、脚本停住以前要做的事
+        self.archive = None                 # 可选的未知页面存档器，未设时用全局默认
+
+    def _archive_unknown(self, page: Page, step: str = '') -> None:
+        """只读存档不认识的页面，绝不改变点击或安全逻辑，出错也不影响任务。"""
+        try:
+            if self.archive is not None:
+                self.archive.save(page, step=step)
+            else:
+                from dragon.unknown_archive import record
+                record(page, step=step)
+        except Exception:
+            pass
 
     def clock(self) -> float:
         """算期限用的时间，暂停的时候不走。"""
@@ -420,6 +432,7 @@ class Game:
                         if lost < 3:        # 多半是切换动画，再看几眼
                             self.pause_for(.5)
                             continue
+                        self._archive_unknown(page, 'home')
                         if blind >= 6:
                             break
                         safe_words = not any(MONEY.search(w.text) for w in page.words)

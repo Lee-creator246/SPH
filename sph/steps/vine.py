@@ -13,14 +13,16 @@ from ..game import Game, Old, Stuck
 from ..reading import Box, Page, closeup, number
 from ..runner import Skip
 from ..vine import play, shop
-from ..vine.hand import Card, read_hand
-from ..vine.score import BASE, LAGERS, Knower, Table, evaluate, grow, rest
+from ..vine.hand import Card, read_hand, vote_hand
+from ..vine.score import BASE, LAGERS, Knower, Table, deck_profile, evaluate, grow, reconcile_play, rest
 from ..vine.table import (SLOT_X, Look, funds, held_count, read_look, read_note, read_offers, reroll_price,
-                          slot_y)
+                          slot_y, verify_clue_delta)
 from .affairs import visit
 from .trials import balance, twice
 
 INSIDE = ('vine_rival', 'vine_levels', 'vine_table', 'vine_shop')
+VINE_PAGES = (*INSIDE, 'vine_done', 'vine_last', 'vine_play', 'vine_skip', 'vine_hint', 'vine_quit', 'vine_round', 'vine_pause')
+IN_MATCH = ('vine_table', 'vine_play', 'vine_shop', 'vine_round', 'vine_pause', 'vine_done', 'vine_last', 'vine_skip', 'vine_hint', 'vine_quit')
 PLAY, DISCARD = (816, 461), (461, 461)
 TAKE = '^领取(奖励)?$'
 AWAY = 640, 300                             # 点这里只会关掉说明框，不会碰到别的
@@ -70,6 +72,7 @@ class Match:
     mismatches: int = 0                     # 选牌后牌型预览对不上的连续次数
     bad: set[str] = field(default_factory=set)          # 买不成的商品
     guess: tuple[int, int] | None = None    # (回合, 打完后应有的分)
+    last_play: tuple[int, int, tuple[str, ...], Table, int] | None = None  # (回合, 战前分, 出牌, 战前牌桌, 预计涨分)
 
 
 # ---- 领奖 ----
@@ -124,13 +127,22 @@ class Seat:
         return Hand(page, look, cards) if cards else None
 
     def steady(self) -> Hand | None:
-        """连着两眼一样才算数：发牌、加分时牌和数字都在动。离开牌桌就返回 None。"""
+        """连着两眼一样立即采信；有轻微单帧抖动时用 3 帧多数决确认。离开牌桌就返回 None。"""
         last = None
+        same_look: list[Hand] = []
         for _ in range(40):
             now = self.glance()
             if now and last and (now.look, now.cards) == (last.look, last.cards):
                 return now
-            if now is None and pages.recognize(self.game.look()) not in ('vine_table', 'vine_play', ''):
+            if now:
+                if same_look and same_look[-1].look != now.look:
+                    same_look.clear()
+                same_look.append(now)
+                if len(same_look) >= 3:
+                    voted = vote_hand([h.cards for h in same_look[-4:]], min_frames=3, quorum=0.7)
+                    if voted is not None:
+                        return Hand(now.page, now.look, voted)
+            elif pages.recognize(self.game.look()) not in ('vine_table', 'vine_play', ''):
                 return None
             last = now
             self.game.pause_for(.25)
@@ -147,9 +159,20 @@ class Seat:
         match, look = self.match, hand.look
         if look.round != match.round:
             self.new_round(look)
-        if match.guess and match.guess[0] == look.round and match.guess[1] != look.mine:
+        if match.last_play and match.last_play[0] == look.round:
+            _, prev_mine, prev_faces, prev_table, pred_score = match.last_play
+            actual_delta = look.mine - prev_mine
+            if actual_delta != pred_score:
+                rec = reconcile_play(prev_faces, prev_table, actual_delta)
+                if rec.calibrated_index is not None:
+                    res = evaluate(prev_faces, rec.table)
+                    match.table = replace(match.table, knowers=grow(rec.table.knowers, prev_faces, res))
+                    self.note(rec.note)
+                else:
+                    self.note(f'这一手预计到 {prev_mine + pred_score} 分，实际 {look.mine}')
+        elif match.guess and match.guess[0] == look.round and match.guess[1] != look.mine:
             self.note(f'这一手预计到 {match.guess[1]} 分，实际 {look.mine}')
-        match.guess, match.spare = None, look.discards
+        match.guess, match.last_play, match.spare = None, None, look.discards
         need = look.foe - look.mine
         if need <= 0:                       # 已经赢了，过场还没出来
             self.game.pause_for(1.)
@@ -183,9 +206,11 @@ class Seat:
         self.game.until(lambda page: self.game.click(spot, page), gone, '弃牌' if step.discard else '出牌', tries=2)
         match.seen += faces
         if not step.discard:
-            result = evaluate(tuple(faces), replace(match.table, discards=look.discards, last_play=look.plays == 1))
+            eval_table = replace(match.table, discards=look.discards, last_play=look.plays == 1)
+            result = evaluate(tuple(faces), eval_table)
             match.table = replace(match.table, knowers=grow(match.table.knowers, tuple(faces), result))
-            match.guess = look.round, look.mine + step.score
+            match.guess = look.round, look.mine + result.score
+            match.last_play = (look.round, look.mine, tuple(faces), eval_table, result.score)
 
     def new_round(self, look: Look) -> None:
         match = self.match
@@ -193,7 +218,9 @@ class Seat:
             match.table = replace(match.table, knowers=rest(match.table.knowers, match.spare))
         elif match.round or look.round != 1:        # 中途接手，或者漏了一回合：到商店再核对
             match.checked = False
-        match.round, match.seen, match.guess, match.mismatches, self.rounds = look.round, [], None, 0, look.rounds
+        match.round, match.seen, match.guess, match.last_play, match.mismatches, self.rounds = (
+            look.round, [], None, None, 0, look.rounds
+        )
 
     def choose(self, hand: Hand, want: set[int]) -> Hand | None:
         """让抬起来的正好是 want 这几张。每次都重新看牌，牌变了就放弃。"""
@@ -254,7 +281,7 @@ class Seat:
             if match.no_reroll:
                 break
             price = reroll_price(page)
-            if not shop.should_reroll(cash, price, rolls):
+            if price != shop.REROLL_COST or not shop.should_reroll(cash, price, rolls, room=room, left=left):
                 break
             rolls += 1
             if not self.spend((499, 645), cash, price):
@@ -270,10 +297,16 @@ class Seat:
         return max(0, self.rounds - self.match.round)
 
     def spend(self, spot: tuple[int, int], cash: int, price: int) -> bool:
-        """点一下，看线索是不是正好少了 price。只点一次。"""
+        """点一下，严格核对购前减购后线索差等于标价；未立即对上时隔 0.28 秒重读最多 3 次。只点一次。"""
         if not self.game.hit(lambda page: spot if pages.recognize(page) == 'vine_shop' else None):
             return False
-        return bool(self.game.wait(lambda page: funds(page) == cash - price, 8.))
+        if self.game.wait(lambda page: verify_clue_delta(cash, funds(page), price), 6.):
+            return True
+        for _ in range(3):
+            self.game.pause_for(.28)
+            if verify_clue_delta(cash, funds(self.game.look()), price):
+                return True
+        return False
 
     def buy(self, deal: shop.Deal, cash: int, shown=()) -> None:
         name, price, x, y, desc = deal.item
@@ -392,12 +425,13 @@ class Vine:
     def __init__(self, game: Game, mode: str = 'repeat', rounds: int = 1, claim: bool = False, budget: int = 5,
                  retry_loss: bool = True, finish_only: bool = False):
         self.game, self.mode, self.claiming, self.retry = game, mode, claim, retry_loss
-        self.unlimited = rounds == 0 and not finish_only
+        self.unlimited = (rounds == 0 or mode == 'continuous') and not finish_only
         self.rounds = 0 if (self.unlimited or finish_only) else rounds - game.earlier.get('rounds', 0)
         self.budget = budget - game.earlier.get('leisure', 0)
         self.seat = Seat(game)
         self.won = self.lost = 0
         self.level: int | None = None       # repeat 模式下记住第一次选中的难度
+        self.deck_key: str = 'standard'     # 按对手编号/关卡说明识别的牌堆模型
         self.why = ''                       # 为什么停下
 
     @property
@@ -429,6 +463,7 @@ class Vine:
                 self.why = f'空闲行程只剩 {idle}'
                 return False
         page = game.look()
+        self.detect_deck(page)
         if page.has('^继续游戏$', GO):
             game.ctx.note('接着打上次没打完的一局')
         elif self.mode == 'advance':
@@ -443,9 +478,19 @@ class Vine:
                 game.hit(lambda p: (106, level_y(self.level - 1)))
                 if not game.wait(lambda p: difficulty(p) == self.level, 3.):
                     game.ctx.note(f'没能切回难度 {self.level}')
-        self.seat.match = Match()
+        self.seat.match = Match(table=Table(deck_key=self.deck_key))
         game.press_word(go, GO, lambda p: pages.recognize(p) != 'vine_levels', '开始竞秘', seconds=12.)
         return True
+
+    def detect_deck(self, page: Page) -> None:
+        """从关卡页或选对手页识别专属牌堆（如 03 劳伦无人物牌、06 库拉蒂月羽双花色）。"""
+        who = rival(page, (210, 470, 336, 615)) or rival(page, (72, 178, 190, 296))
+        text = ''.join(w.text for w in page.words)
+        profile = deck_profile(who, text)
+        if profile.key != self.deck_key:
+            self.deck_key = profile.key
+            if profile.key != 'standard':
+                self.game.ctx.note(f'识别到对手专属牌堆：{profile.key}')
 
     def next_level(self) -> bool:
         """选第一个还没打过的难度。八个都打过了，就换下一名对手。"""
@@ -578,10 +623,10 @@ class Vine:
         game.paid('rounds', 1)
         if pages.recognize(game.look()) != 'vine_done':
             return
-        again = not self.enough() and (self.mode == 'repeat' or not win)
+        again = not self.enough() and (self.mode in ('repeat', 'continuous') or not win)
         away = lambda page: pages.recognize(page) != 'vine_done'
         if again:
-            self.seat.match = Match()
+            self.seat.match = Match(table=Table(deck_key=self.deck_key))
             game.press_word('^重新挑战$', END, away, '重新挑战', seconds=12.)
             return
 
@@ -597,7 +642,12 @@ class Vine:
     def run(self) -> None:
         game, lost, playing = self.game, 0, 0
         now = game.where()[0]
-        if now not in (*INSIDE, 'vine_done', 'vine_last', 'vine_play', 'vine_skip', 'vine_hint', 'vine_quit', 'vine_round'):
+        if now == '':
+            # 刚切进来可能正处在出牌/换回合过场动画，稍等 2 秒确认是不是已在牌局里
+            now = game.wait_page(VINE_PAGES, 2.) or game.where()[0]
+        if now in IN_MATCH:
+            game.ctx.note('已在红藤牌局中，立刻接手')
+        elif now not in VINE_PAGES:
             visit(game, '红藤秘弈', INSIDE)
         while True:
             now, page = game.where()
@@ -626,6 +676,7 @@ class Vine:
                 elif now == 'vine_rival':
                     if self.enough():
                         break
+                    self.detect_deck(page)
                     game.press_word('^挑战$', (1060, 600, 1180, 665), lambda p: pages.recognize(p) == 'vine_levels', '打开关卡')
                 elif now == 'vine_levels':
                     if self.enough() or not self.start() and self.enough():
@@ -676,8 +727,8 @@ def difficulty(page: Page) -> int | None:
 
 
 def rival(page: Page, box: Box) -> int | None:
-    """第几名对手：01～04。"""
-    word = page.one('^0[1-4]$', box) or closeup(page, box).one('^0[1-4]$', box)
+    """第几名对手：01～06。"""
+    word = page.one('^0[1-6]$', box) or closeup(page, box).one('^0[1-6]$', box)
     return int(word.text) if word else None
 
 

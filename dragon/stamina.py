@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime
 from pathlib import Path
 
@@ -195,7 +196,7 @@ def _dungeon_unit(name: str) -> int:
 
 
 def plan_today(stamina_now: int | None, vouchers: int | None, weekly_done: int, weekday: int,
-               items, activity=None) -> tuple[list[str], dict[str, str]]:
+               items, activity=None, *, hotel_done: bool = False) -> tuple[list[str], dict[str, str]]:
     """资源盘点之后，按设置算出今天各步骤大概做多少。
 
     items：按队列顺序的 (步骤 id, 是否勾选, 参数)。activity：盘点看到的（sph.steps.survey.Found），活跃度
@@ -271,8 +272,15 @@ def plan_today(stamina_now: int | None, vouchers: int | None, weekly_done: int, 
                 spend_idle += min(p['budget'], idle)
                 idle -= min(p['budget'], idle)
     if activity is not None and 'rewards' in on:
-        lines.append(_activity_line(activity, spend_energy, spend_idle, 'estate' in on,
-                                    {**defaults('rewards'), **on['rewards']}, idle))
+        if activity.score is not None and activity.score >= ACTIVITY_GOAL and getattr(activity, 'roam_claimed', False):
+            skip['rewards'] = '今天活跃度已满 100 且每日奖励已领完'
+            lines.append(f'活跃：现在 {activity.score}，每日奖励已全部领完，今天跳过「领取日常奖励」')
+        else:
+            lines.append(_activity_line(activity, spend_energy, spend_idle, 'estate' in on,
+                                        {**defaults('rewards'), **on['rewards']}, idle))
+    if hotel_done and 'hotel' in on and os.environ.get('SPH_HOTEL_ANYWAY') != '1':
+        skip['hotel'] = '本周旅馆积分 3000/3000 且每周报酬已领完'
+        lines.append('旅馆：本周积分 3000/3000 且每周报酬已领完，本周跳过')
     return lines, skip
 
 

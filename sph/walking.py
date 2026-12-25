@@ -11,8 +11,10 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from .boxes import BUS, DetectionBox
 from .game import Game
 from .reading import Box, Page, closeup
+from .servo import servo_to
 
 PROMPT: Box = (560, 290, 960, 470)          # 「F 开启历练」这类提示出现的地方
 Spot = tuple[int, int]
@@ -26,13 +28,69 @@ def picture(name: str) -> np.ndarray:
     return _images[name]
 
 
+def find_picture_box(
+    page: Page,
+    name: str,
+    least: float,
+    *,
+    label: str = '',
+    kind: str = 'target',
+    color: str = '#00e676',
+    source: str = 'walking',
+) -> DetectionBox | None:
+    """标记的完整外框（规范 1280×720 坐标），并发布到 BoxBus。左上角小地图不看。
+
+    1.0x 未命中时尝试 0.85x / 1.15x 多尺度回退，避免远近距离导致模板漏检。
+    """
+    base = picture(name)
+    img_h, img_w = page.image.shape[:2]
+
+    def match_at(scale: float) -> tuple[float, int, int, int, int] | None:
+        if scale == 1.0:
+            tmpl = base
+        else:
+            tw = max(4, round(base.shape[1] * scale))
+            th = max(4, round(base.shape[0] * scale))
+            if tw >= img_w or th >= img_h:
+                return None
+            interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+            tmpl = cv2.resize(base, (tw, th), interpolation=interp)
+        score = cv2.matchTemplate(page.image, tmpl, cv2.TM_CCOEFF_NORMED)
+        score[:220, :220] = -1
+        _, best, _, (x, y) = cv2.minMaxLoc(score)
+        return float(best), int(x), int(y), tmpl.shape[1], tmpl.shape[0]
+
+    hit = match_at(1.0)
+    if hit is None or hit[0] < least:
+        best_alt = None
+        for scale in (0.85, 1.15):
+            cand = match_at(scale)
+            if cand is not None and (best_alt is None or cand[0] > best_alt[0]):
+                best_alt = cand
+        if best_alt is not None and best_alt[0] >= least:
+            hit = best_alt
+        else:
+            return None
+
+    best, x, y, w, h = hit
+    box = DetectionBox(
+        x1=float(x),
+        y1=float(y),
+        x2=float(x + w),
+        y2=float(y + h),
+        label=label or name,
+        score=best,
+        kind=kind,
+        color=color,
+    )
+    BUS.publish([box], aim=(640.0, box.cy), source=source)
+    return box
+
+
 def find_picture(page: Page, name: str, least: float) -> Spot | None:
     """标记在画面哪里。左上角是小地图，上面有一样的小图标，不看。"""
-    small = picture(name)
-    score = cv2.matchTemplate(page.image, small, cv2.TM_CCOEFF_NORMED)
-    score[:220, :220] = -1
-    _, best, _, (x, y) = cv2.minMaxLoc(score)
-    return (x + small.shape[1] // 2, y + small.shape[0] // 2) if best >= least else None
+    box = find_picture_box(page, name, least)
+    return (int(box.cx), int(box.cy)) if box is not None else None
 
 
 def reward_mark(page: Page) -> Spot | None:
@@ -73,68 +131,35 @@ def turn_for(x: int, y: int, before: int | None = None) -> tuple[int, bool]:
     return side * round(amount), walk
 
 
-def walk_to(game: Game, find: Callable[[Page], Spot | None], arrived: Callable[[Page], object], steps: int = 60,
-            search: bool = True):
+def walk_to(game: Game, find: Callable[[Page], Spot | DetectionBox | None], arrived: Callable[[Page], object],
+            steps: int = 60, search: bool = True):
     """朝 find 找到的标记走，直到 arrived 连续两帧成立，返回它的结果；走不到返回 None。
 
-    search：看不见标记时原地转着找。为 False 时先直着往前走几步（刚传送过来，入口多半就在正前方）。
+    使用分步稳健视觉伺服（sph/servo.py, paced=True）：先对准方向，再短步稳步前进并短暂停顿
+    让画面停稳无拖影，每帧实时向 BoxBus 发布识别框与瞄准准星。
     """
-    before, last, same, lost, blocked, flips = None, None, 0, 0, 0, 0
-    last_side, close_seen = 1, False
-    for _ in range(steps):
-        page = game.look()
-        if arrived(page):
-            game.pause_for(.12)
-            if got := arrived(game.look()):
-                return got
-            continue
-        spot = find(page)
-        if spot is None:
-            lost += 1
-            before = last = None
-            flips = 0
-            if lost == 1 and close_seen:            # 刚正对目标往前走就消失，多半走过了光柱，退半步让提示露出来
-                close_seen = False
-                game.tap('s', .45)
-                continue
-            close_seen = False
-            if not search and lost <= 6:
-                game.tap('w', .3)
-            else:
-                if lost % 8 == 0:                   # 转了一圈还没有，可能贴着墙被挡住了
-                    game.tap('s', .4)
-                game.turn(last_side * 1300)
-            continue
-        lost = 0
-        amount, walk = turn_for(*spot, before)
-        off = spot[0] - 640
-        if abs(off) > 20:
-            last_side = 1 if off > 0 else -1
-        flips = flips + 1 if before and off * before < 0 else 0
-        before = off
-        if amount:
-            game.turn(amount)
-        if not walk and flips < 2:
-            last = None
-            close_seen = False
-            continue
-        if flips >= 2:
-            flips = 0
-            close_seen = True
-            game.tap('w', .22)
-            continue
-        # 一直往前走，标记却不动，就是被东西挡住了
-        same = same + 1 if last and abs(spot[0] - last[0]) < 10 and abs(spot[1] - last[1]) < 4 else 0
-        last = spot
-        if same >= 4:
-            blocked, same, last, close_seen = blocked + 1, 0, None, False
-            if blocked % 3 == 1:
-                game.tap('space')
-                game.tap('w', .5)
-            else:
-                game.tap('s', .35)
-                game.tap('d' if blocked % 3 == 2 else 'a', .65)
-            continue
-        close_seen = abs(off) < 220 or spot[1] < 240
-        game.tap('w', .3)
-    return None
+    def detect(page: Page) -> DetectionBox | None:
+        found = find(page)
+        if found is None:
+            return None
+        if isinstance(found, DetectionBox):
+            return found
+        return DetectionBox.around(found[0], found[1], 48.0, 48.0, 'mark', score=1.0, kind='target')
+
+    return servo_to(
+        game,
+        detect,
+        arrived,
+        aim_x=640.0,
+        max_steps=steps,
+        search=search,
+        source='walking',
+        paced=True,
+        walk_band=140.0,
+        step_hold=0.28,
+        pulse_hold=0.16,
+        step_pause=0.16,
+        close_y=255.0,
+        overshoot_tap=0.45,
+        confirm_delay=0.15,
+    )

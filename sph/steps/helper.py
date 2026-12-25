@@ -14,10 +14,12 @@ import cv2
 import numpy as np
 
 from .. import pages
+from ..boxes import BUS, DetectionBox
 from ..fighting import Fight, Style, in_battle
 from ..game import Game, NoView, Old, Stuck
 from ..reading import Box, Page, closeup
-from ..walking import PROMPT, find_picture, turn_for
+from ..servo import CALIBRATOR, VisualStuckDetector
+from ..walking import PROMPT, find_picture_box, turn_for
 
 CHOICES: Box = (820, 280, 1180, 540)        # 对话右边的选项（避开底部台词与右侧按键表）
 SPEECH: Box = (200, 520, 1080, 700)         # 对话下面的台词
@@ -165,7 +167,8 @@ def in_field(page: Page) -> bool:
 def mark(page: Page) -> tuple[int, int] | None:
     """任务目标的粉白色标记。"""
     try:
-        return find_picture(page, 'quest_mark', .76)
+        box = find_picture_box(page, 'quest_mark', .76, label='任务标记', kind='quest', color='#ff80ab', source='helper')
+        return (int(box.cx), int(box.cy)) if box is not None else None
     except FileNotFoundError:
         return None
 
@@ -182,6 +185,8 @@ class Helper:
         self.said = ''
         self.pressed: dict[str, int] = {}
         self.story_seen = 0
+        self.stuck = VisualStuckDetector(stuck_seconds=1.5)
+        self.calibrator = CALIBRATOR
         self.fresh('')
 
     battle = property(lambda self: bool(self.params.get('battle')))
@@ -194,6 +199,7 @@ class Helper:
 
     def fresh(self, goal: str) -> None:
         self.goal, self.best, self.same, self.around, self.before, self.blind, self.last_spot = goal, None, 0, 0, None, 0, None
+        self.stuck.reset()
 
     def say(self, text: str) -> None:
         """同一句话只说一次。"""
@@ -228,17 +234,20 @@ class Helper:
     def step(self, page: Page) -> float:
         """看一眼，做一件事，返回歇多久再看。"""
         if in_battle(page):
+            self.game.hands.lift('w')
             self.story_seen = 0
             if not self.battle:
                 self.say('战斗中，等你打完')
                 return .5
             return self.fight()
         if self.talk and (ok := skip_confirm(page)):
+            self.game.hands.lift('w')
             self.story_seen = 0
             self.say('确认跳过剧情')
             self.game.click(ok, page)
             return .6
         if in_story(page):
+            self.game.hands.lift('w')
             if not self.talk:
                 return .5
             explicit = page.has('^(自动|跳过|隐藏|回顾)$', (900, 0, 1280, 100)) or page.has('[\u4e00-\u9fff]{2}', SPEECH) or bool(choices(page))
@@ -249,6 +258,7 @@ class Helper:
         self.story_seen = 0
         if self.quest and in_field(page):
             return self.follow(page)
+        self.game.hands.lift('w')
         self.say('等待战斗' if self.battle and not (self.talk or self.quest) else
                  '等待对话' if self.talk and not self.quest else '等待下一步')
         return .3
@@ -315,15 +325,26 @@ class Helper:
         if NON_WALK.search(goal.text):
             self.say(f'「{goal.text}」需要你自己操作')
             return .8
-        offer = next((re.sub(r'^[|丨F\[\]【】]+', '', w.text) for w in closeup(page, PROMPT, 1.5).words
-                      if w.x > 660 and re.search('[\u4e00-\u9fff]{2}', w.text)), '')
+        offer_word = next((w for w in closeup(page, PROMPT, 1.5).words
+                           if w.x > 660 and re.search('[\u4e00-\u9fff]{2}', w.text)), None)
+        offer = re.sub(r'^[|丨F\[\]【】]+', '', offer_word.text) if offer_word else ''
+        if offer_word is not None:
+            BUS.publish(
+                [DetectionBox(float(offer_word.box[0]), float(offer_word.box[1]),
+                              float(offer_word.box[2]), float(offer_word.box[3]),
+                              label=f'F {offer}', score=1.0, kind='interact', color='#ffd54f')],
+                source='helper',
+                update_aim=False,
+            )
         press_key = f'{goal.text}|{offer}'
         if offer and fits(goal, offer) and self.pressed.get(press_key, 0) < 3:
+            game.hands.lift('w')
             self.pressed[press_key] = self.pressed.get(press_key, 0) + 1
             self.say(f'{goal.text}：{offer}')
             game.tap('f')
             return 1.2
         if goal.done:
+            game.hands.lift('w')
             self.say(f'{goal.text}：等任务更新')
             return .6
         return self.move(page, goal)
@@ -331,15 +352,20 @@ class Helper:
     def move(self, page: Page, goal: Goal) -> float:
         game = self.game
         if self.around >= self.GIVE_UP:
+            game.hands.lift('w')
             self.say(f'{goal.text}：走不过去，请你带一段路')
             if self.best is not None and goal.metres is not None and abs(goal.metres - self.best) > 6:
                 self.fresh(self.goal)               # 用户带过去了，接着跟
             return .6
         if goal.metres is not None and goal.metres <= 1:
+            game.hands.lift('w')
             self.say(f'{goal.text}：到了，等你操作')
             return .6
         spot = mark(page)
         if spot is None:
+            game.hands.lift('w')
+            BUS.publish([], aim=None, source='helper')
+            self.stuck.reset()
             self.blind += 1
             if self.blind > 24:                     # 转了几圈都没有
                 self.say(f'{goal.text}：没看到任务标记，请你转向目标')
@@ -348,14 +374,19 @@ class Helper:
                 game.turn(1300)
             return .2
         self.blind = 0
+        box = DetectionBox.around(float(spot[0]), float(spot[1]), 44.0, 44.0, '任务标记', score=1.0, kind='quest', color='#ff80ab')
+        BUS.publish([box], aim=(640.0, box.cy), source='helper')
         self.say(f'{goal.text}：跟着标记走')
         amount, walk = turn_for(*spot, self.before)
         self.before = spot[0] - 640
         if amount:
             game.turn(amount)
+            game.pause_for(.10)
         if not walk:
+            game.hands.lift('w')
             self.last_spot = None
-            return .05
+            self.stuck.reset()
+            return .12
         near = goal.metres is not None and goal.metres < 9
         if goal.metres is not None:
             if self.best is None or goal.metres < self.best:
@@ -365,17 +396,21 @@ class Helper:
         else:
             self.same = self.same + 1 if self.last_spot and abs(spot[0] - self.last_spot[0]) < 10 and abs(spot[1] - self.last_spot[1]) < 4 else 0
             self.last_spot = spot
-        if self.same >= self.SAME:
+        visual_stuck = self.stuck.observe(box, game.clock(), moving=True)
+        if self.same >= self.SAME or visual_stuck:
             self.last_spot = None
             self.dodge()
-            return .1
-        game.tap('w', .25 if near else .8)
-        return .02
+            return .16
+        game.hands.lift('w')
+        game.tap('w', .20 if near else .35)
+        return .16
 
     def dodge(self) -> None:
         """被挡住了：先跳，再左右绕。"""
         game = self.game
+        game.hands.lift('w')
         self.around, self.same = self.around + 1, 0
+        self.stuck.reset()
         if self.around % 3 == 1:
             game.tap('space')
             game.tap('w', .6)

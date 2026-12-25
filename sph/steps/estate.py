@@ -101,6 +101,7 @@ def dispatch(game: Game) -> bool:
 
     open_assist()
     done, reopened = False, 0
+    in_progress = False
     primary = '^(再次协助|一键协助|一键领取|全部领取|再次派遣|一键派遣)$'
     for _ in range(6):                          # 先领报告、再重新派遣，最多几下
         found = game.wait(
@@ -110,6 +111,8 @@ def dispatch(game: Game) -> bool:
         )
         if not found:
             page = game.look()
+            if page.has('召回|协助中|派遣中|进行中', ONE_KEY) or page.has('协助中|派遣中', ASSIST_LIST):
+                in_progress = True
             # 领完协助报告如果自动退回地产主界面且还有空位（如 0/N、1/3、2/3），再点一次进协助总览派遣
             if done and reopened < 2 and (_has_free_slot(page) or page.has('协助完成', ASSIST)):
                 reopened += 1
@@ -120,6 +123,8 @@ def dispatch(game: Game) -> bool:
                 continue
             break
         if DANGER.search(found.text):
+            if '召回' in found.text:
+                in_progress = True
             break
         game.press_word(f'^{re.escape(found.text)}$', ONE_KEY,
                         lambda p, old=found.text: pages.recognize(p) == 'gained'
@@ -128,6 +133,11 @@ def dispatch(game: Game) -> bool:
         done = True
         if game.where()[0] == 'gained':
             close_gains(game)
+    if not in_progress:
+        last = game.seen
+        if last is not None and (last.has('召回|协助中|派遣中|进行中', ONE_KEY) or last.has('协助中|派遣中', ASSIST_LIST)):
+            in_progress = True
+    game.facts['estate_in_progress'] = in_progress
     return done
 
 
@@ -135,5 +145,10 @@ def run(game: Game, params) -> str:
     open_estate(game)
     got = income(game)
     sent = dispatch(game)
+    in_progress = bool(game.facts.get('estate_in_progress', False))
+    if hasattr(game.ctx, 'observe'):
+        game.ctx.observe('estate', estate_in_progress=in_progress)
+    if in_progress and hasattr(game.ctx, 'mark_partial'):
+        game.ctx.mark_partial('estate', '协助仍在进行中，稍后再收', {'estate_in_progress': True})
     game.home()
     return '，'.join(('已收地产收益' if got else '没有可收的收益', '已重新派遣' if sent else '不用重新派遣'))

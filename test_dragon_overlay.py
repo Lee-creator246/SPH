@@ -1,9 +1,12 @@
 """游戏画面上的进度（dragon/overlay.py）。"""
 import unittest
+from unittest.mock import MagicMock, patch
 
 from PySide6.QtWidgets import QApplication
 
-from dragon.overlay import HINT, Overlay
+from dragon import overlay as overlay_mod
+from dragon.overlay import HINT, MODES, Overlay, WDA_EXCLUDEFROMCAPTURE
+from sph.boxes import BoxBus, DetectionBox
 
 
 class OverlayTest(unittest.TestCase):
@@ -11,9 +14,9 @@ class OverlayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def make(self, rect=None):
+    def make(self, rect=None, bus=None, mode='status'):
         box = [rect]
-        o = Overlay(locate=lambda: box[0])
+        o = Overlay(locate=lambda: box[0], bus=bus, mode=mode, hotkey=False)
         self.addCleanup(o.dispose)
         return o, box
 
@@ -59,6 +62,7 @@ class OverlayTest(unittest.TestCase):
         image = o.grab().toImage()
         self.assertFalse(image.isNull())
         self.assertIn('F8', HINT)
+        self.assertIn('F12', HINT)
 
     def test_click_through_and_never_takes_focus(self):
         from PySide6.QtCore import Qt
@@ -68,6 +72,61 @@ class OverlayTest(unittest.TestCase):
             self.assertTrue(flags & flag, flag)
         self.assertTrue(o.testAttribute(Qt.WA_ShowWithoutActivating))
         self.assertTrue(o.testAttribute(Qt.WA_TransparentForMouseEvents))
+
+    def test_three_mode_toggle_and_debug_boxes_rendering(self):
+        bus = BoxBus(ttl=5.0)
+        bus.publish(
+            [DetectionBox(500, 260, 620, 360, label='beacon', score=0.93, color='#00e676')],
+            aim=(640, 310),
+            source='test',
+        )
+        o, _ = self.make(rect=(50, 40, 1280, 720), bus=bus)
+        self.assertEqual(o.mode, 'status')
+        o.begin()
+        self.assertTrue(o.isVisible())
+
+        # status -> debug_boxes (covers full game client rect)
+        self.assertEqual(o.cycle_mode(), 'debug_boxes')
+        self.assertEqual(o.placed, (50, 40, 1280, 720))
+        self.assertTrue(o.isVisible())
+        img = o.grab().toImage()
+        self.assertFalse(img.isNull())
+
+        # debug_boxes -> off (hides overlay)
+        self.assertEqual(o.cycle_mode(), 'off')
+        self.assertFalse(o.isVisible())
+
+        # off -> status (shows compact card again)
+        self.assertEqual(o.cycle_mode(), 'status')
+        self.assertTrue(o.isVisible())
+        self.assertEqual(o.placed[:2], (66, 40 + int(720 * .40)))
+
+        # Invalid mode raises ValueError
+        with self.assertRaises(ValueError):
+            o.set_mode('invalid')
+        self.assertEqual(MODES, ('off', 'status', 'debug_boxes'))
+
+    def test_exclude_from_capture_and_f12_hotkey(self):
+        fake_user32 = MagicMock()
+        fake_user32.GetWindowLongW.return_value = 0
+        fake_user32.SetWindowDisplayAffinity.return_value = 1
+        fake_user32.GetWindowRect.return_value = 0
+        # Rising edge of F12: pressed -> still pressed -> released -> pressed again
+        fake_user32.GetAsyncKeyState.side_effect = [0x8000, 0x8000, 0, 0x8000]
+
+        with patch.object(overlay_mod, '_USER32', fake_user32):
+            o = Overlay(locate=lambda: (0, 0, 1280, 720), hotkey=True)
+            self.addCleanup(o.dispose)
+            o._click_through()
+            fake_user32.SetWindowDisplayAffinity.assert_called_with(int(o.winId()), WDA_EXCLUDEFROMCAPTURE)
+            self.assertTrue(o.capture_excluded)
+
+            self.assertTrue(o.poll_hotkey())
+            self.assertEqual(o.mode, 'debug_boxes')
+            self.assertFalse(o.poll_hotkey())       # held down -> no repeat
+            self.assertFalse(o.poll_hotkey())       # released
+            self.assertTrue(o.poll_hotkey())        # pressed again -> cycles to off
+            self.assertEqual(o.mode, 'off')
 
 
 if __name__ == '__main__':

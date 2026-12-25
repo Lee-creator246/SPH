@@ -11,26 +11,27 @@ from PySide6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import FluentIcon as Icon, Theme, isDarkTheme, setTheme, setThemeColor
 from qframelesswindow import FramelessWindow
 
-from . import paths, prefs as prefs_store, skin, version
+from . import i18n, paths, prefs as prefs_store, skin, updater, version
+from .i18n import t
 from .controller import Controller
 from .helpers import Helpers
 from .kit import Button, Glyph, Mark, NavItem, colors, label, layout
 
-F8, F10 = 0x77, 0x79
+F8, F10, F12 = 0x77, 0x79, 0x7B
 WIDE, NARROW = 204, 64              # 侧边栏展开和收起时的宽度
 FOLD_BELOW = 1080                   # 窗口比这窄就自动收起侧边栏
 THEMES = {'dark': Theme.DARK, 'light': Theme.LIGHT, 'system': Theme.AUTO}
 
 
 class Hotkeys(QTimer):
-    """在游戏里也要能按 F8、F10，所以直接看键盘状态。只看这两个键。"""
+    """在游戏里也要能按 F8、F10、F12，所以直接看键盘状态。"""
 
     pressed = Signal(int)
 
     def __init__(self, parent):
         super().__init__(parent)
         self.setInterval(28)
-        self.held = {F8: False, F10: False}
+        self.held = {F8: False, F10: False, F12: False}
         self.timeout.connect(self.look)
 
     @staticmethod
@@ -59,8 +60,8 @@ class Sidebar(skin.NightWall):
         self.fold_btn.setFixedWidth(28)
         self.fold_btn.tint = '#c4d3ff'
         self.fold_btn.refresh()
-        self.fold_btn.setAccessibleName('收起或展开侧边栏')
-        self.fold_btn.setToolTip('收起或展开侧边栏')
+        self.fold_btn.setAccessibleName(t('app.sidebar.fold'))
+        self.fold_btn.setToolTip(t('app.sidebar.fold'))
         head.addWidget(self.mark)
         head.addWidget(self.name, 1)
         head.addWidget(self.fold_btn)
@@ -103,6 +104,19 @@ class Sidebar(skin.NightWall):
         for k, item in self.items.items():
             item.setChecked(k == key)
 
+    def retranslate(self):
+        fold_tip = t('app.sidebar.fold')
+        self.fold_btn.setAccessibleName(fold_tip)
+        self.fold_btn.setToolTip(fold_tip)
+        for key, nav_key in (
+                ('dragon', 'nav.dragon'),
+                ('tasks', 'nav.tasks'),
+                ('logs', 'nav.logs'),
+                ('settings', 'nav.settings'),
+                ('about', 'nav.about')):
+            if key in self.items:
+                self.items[key].set_title(t(nav_key))
+
     def show_power(self, text: str):
         """空的就藏起来。"""
         self.power.setToolTip(text)
@@ -114,15 +128,17 @@ class Sidebar(skin.NightWall):
 class MainWindow(FramelessWindow):
     pref_changed = Signal(str)
     noted = Signal(str)             # 「日志」页的一行
+    update_checked = Signal(object)  # 检查更新结果（UpdateResult）
 
     def __init__(self, make_toolbox=None, icon: str = ''):
         super().__init__()
         self.prefs = prefs_store.load(paths.CONFIG)
+        i18n.set_lang(self.prefs.language)
         setTheme(THEMES[self.prefs.theme])
         setThemeColor(skin.ACCENT, save=False)
         self.setObjectName('shell')
         self.setAttribute(Qt.WA_StyledBackground)
-        self.setWindowTitle(f'SPH {version.NAME}')
+        self.setWindowTitle(t('app.title', version=version.NAME))
         if icon:
             self.setWindowIcon(QIcon(icon))
         self.setMinimumSize(960, 640)
@@ -158,6 +174,8 @@ class MainWindow(FramelessWindow):
         self.move(max(room.left(), room.center().x() - self.width() // 2),
                   max(room.top(), room.center().y() - self.height() // 2))
         self.open_page('dragon')
+        self.apply_debug_overlay(self.prefs.debug_overlay)
+        self._unsub_lang = i18n.on_lang_change(self._on_lang_changed)
         self.refresh()
 
     # ---- 搭起来 ----
@@ -177,11 +195,11 @@ class MainWindow(FramelessWindow):
         from .settings import SettingsPage
         from .solo import SoloPage
         for key, title, icon, low, make in (
-                ('dragon', '一条龙', Icon.PLAY_SOLID, False, lambda: DragonPage(self, self.dragon)),
-                ('tasks', '单项任务', Icon.MIX_VOLUMES, False, lambda: SoloPage(self, self.pages['dragon'])),
-                ('logs', '日志', Icon.DOCUMENT, False, lambda: JournalPage(self)),
-                ('settings', '设置', Icon.SETTING, True, lambda: SettingsPage(self)),
-                ('about', '关于', Icon.INFO, True, lambda: AboutPage(self))):
+                ('dragon', t('nav.dragon'), Icon.PLAY_SOLID, False, lambda: DragonPage(self, self.dragon)),
+                ('tasks', t('nav.tasks'), Icon.MIX_VOLUMES, False, lambda: SoloPage(self, self.pages['dragon'])),
+                ('logs', t('nav.logs'), Icon.DOCUMENT, False, lambda: JournalPage(self)),
+                ('settings', t('nav.settings'), Icon.SETTING, True, lambda: SettingsPage(self)),
+                ('about', t('nav.about'), Icon.INFO, True, lambda: AboutPage(self))):
             self.sidebar.add(key, title, icon, low)
             self.pages[key] = make()
             self.content.addWidget(self.pages[key])
@@ -231,8 +249,57 @@ class MainWindow(FramelessWindow):
         if name == 'theme':
             setTheme(THEMES[value])
             self.dress()
+        elif name == 'language':
+            i18n.set_lang(value)
+        elif name == 'debug_overlay':
+            self.apply_debug_overlay(bool(value))
         self.helpers.refresh()
         self.pref_changed.emit(name)
+
+    def _on_lang_changed(self, _lang: str):
+        self.retranslate()
+
+    def retranslate(self):
+        """切换语言后刷新窗口、侧边栏、所有页面和悬浮层文案。"""
+        self.setWindowTitle(t('app.title', version=version.NAME))
+        self.sidebar.retranslate()
+        for page in self.pages.values():
+            if hasattr(page, 'retranslate'):
+                page.retranslate()
+        self.refresh()
+
+    def apply_debug_overlay(self, enabled: bool):
+        """同步调试识别框悬浮层模式（兼容旧版 overlay）。"""
+        dragon_page = self.pages.get('dragon')
+        overlay = getattr(dragon_page, 'overlay', None)
+        if overlay is None:
+            return
+        set_mode = getattr(overlay, 'set_mode', None)
+        if callable(set_mode):
+            try:
+                set_mode('debug_boxes' if enabled else 'status')
+            except Exception:
+                pass
+
+    def toggle_debug_overlay(self):
+        """切换调试识别框悬浮层（F12 或设置开关）。"""
+        self.set_pref('debug_overlay', not self.prefs.debug_overlay)
+
+    def check_updates(self, *, opener=None):
+        """非阻塞检查 GitHub Releases 更新，结果通过 update_checked 信号回到主线程。"""
+        return updater.check_updates_async(self.update_checked.emit, opener=opener)
+
+    def export_diagnostic_bundle(self, out_path=None):
+        """一键导出诊断包（延迟导入 dragon.evidence.export_diagnostic_zip）。"""
+        try:
+            from . import evidence
+            fn = getattr(evidence, 'export_diagnostic_zip', None)
+            if not callable(fn):
+                return None, t('app.diag.unsupported')
+            result_path = fn(out_path) if out_path is not None else fn()
+            return result_path, ''
+        except Exception as exc:
+            return None, t('app.diag.failed', error=exc)
 
     # ---- 状态 ----
     def refresh(self):
@@ -240,8 +307,12 @@ class MainWindow(FramelessWindow):
         solo = self.solo
         running = self.dragon.active
         helping = solo.power_title() if solo is not None else ''
-        self.state.setText('已暂停' if self.dragon.paused else '正在运行' if running else '正在帮忙' if helping else '空闲')
-        self.sidebar.show_power(helping or ('停止 F8' if running else ''))
+        self.state.setText(
+            t('app.state.paused') if self.dragon.paused
+            else t('app.state.running') if running
+            else t('app.state.helping') if helping
+            else t('app.state.idle'))
+        self.sidebar.show_power(helping or (t('app.power.stop_f8') if running else ''))
         if solo is not None:
             solo.follow_helpers()
 
@@ -259,12 +330,14 @@ class MainWindow(FramelessWindow):
             self.pages['dragon']._on_stop_clicked()
         if self.helpers.active:
             self.helpers.stop()
-            self.note('已停下')
+            self.note(t('app.state.stopped'))
         self.refresh()
 
     def _on_key(self, key: int):
         if key == F8:
             self.halt()
+        elif key == F12:
+            self.toggle_debug_overlay()
         elif self.dragon.active:
             self.dragon.pause_key.emit()
 
@@ -292,6 +365,9 @@ class MainWindow(FramelessWindow):
         self.titleBar.raise_()
 
     def closeEvent(self, event):
+        if getattr(self, '_unsub_lang', None):
+            self._unsub_lang()
+            self._unsub_lang = None
         self.keys.stop()
         self.files.stop()
         self.helpers.shutdown()

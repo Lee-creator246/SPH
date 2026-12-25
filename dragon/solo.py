@@ -19,6 +19,7 @@ from sph import window as game_window
 from . import catalog, paths, skin, store
 from .contracts import Status
 from .helpers import KEYS as HELPERS
+from .i18n import t, tr_text
 from .page import SPENDS, TaskPanel, _record_state
 from .settings import row, switch
 
@@ -308,7 +309,8 @@ class SoloPage(QWidget):
         box.setMinimumWidth(206)
         root = layout(box, margins=(14, 14, 14, 14), gap=10)
         head = layout(None, True, (6, 0, 0, 0))
-        head.addWidget(skin.Heading('单项任务', 'Affairs'))
+        self.list_heading = skin.Heading(t('solo.heading.list'), 'Affairs')
+        head.addWidget(self.list_heading)
         head.addStretch()
         root.addLayout(head)
         area = scroll()
@@ -352,10 +354,10 @@ class SoloPage(QWidget):
         texts.addWidget(self.plan_lbl)
         texts.addWidget(self.note_lbl)
         bar.addLayout(texts, 1)
-        self.go_btn = Button('go', '开始', Icon.PLAY_SOLID, self.go, 46)
+        self.go_btn = Button('go', t('common.start'), Icon.PLAY_SOLID, self.go, 46)
         self.go_btn.setFont(font(16, True))
         self.go_btn.setMinimumWidth(122)
-        self.stop_btn = Button('go', '停止 F8', None, self.stop, 46)
+        self.stop_btn = Button('go', t('common.stop_f8'), None, self.stop, 46)
         self.stop_btn.set_tone('red')
         self.stop_btn.setFont(font(15, True, serif=True))
         bar.addWidget(self.go_btn, 0, Qt.AlignVCenter)
@@ -370,7 +372,8 @@ class SoloPage(QWidget):
         self.options_head = QStackedWidget()
         self.options_head.setFixedHeight(38)
         head = layout(None, True, gap=8)
-        head.addWidget(skin.Heading('任务设置', 'Options'))
+        self.options_heading = skin.Heading(t('solo.heading.options'), 'Options')
+        head.addWidget(self.options_heading)
         head.addWidget(self.options_head, 1)
         root.addLayout(head)
         self.share_lbl = caption('')
@@ -419,8 +422,25 @@ class SoloPage(QWidget):
             stack.setCurrentIndex(at)
         for k, row in self.rows.items():
             row.set_picked(k == key)
-        self.share_lbl.setText('自动保存。' if self.topics[key].helper else '和一条龙共用，改一处两边都变。')
+        self.share_lbl.setText(t('solo.share.helper') if self.topics[key].helper else t('solo.share.step'))
         self.list_area.ensureWidgetVisible(self.rows[key], 0, 6)
+        self.refresh()
+
+    def retranslate(self):
+        self.list_heading.set_text(t('solo.heading.list'))
+        self.options_heading.set_text(t('solo.heading.options'))
+        self.stop_btn.setText(t('common.stop_f8'))
+        for key, row_w in self.rows.items():
+            topic = self.topics[key]
+            shown = t(f'solo.helper.{key}.name', default=topic.name) if topic.helper else t(f'step.{key}.name', default=topic.name)
+            row_w.name_lbl.setText(shown)
+            row_w.setAccessibleName(shown)
+        for i, (key, topic) in enumerate(self.topics.items()):
+            banner = self.heads.widget(i)
+            if banner is not None and hasattr(banner, 'set_text'):
+                shown = t(f'solo.helper.{key}.name', default=topic.name) if topic.helper else t(f'step.{key}.name', default=topic.name)
+                banner.set_text(shown)
+        self.share_lbl.setText(t('solo.share.helper') if self.topics[self.selected].helper else t('solo.share.step'))
         self.refresh()
 
     def helper_on(self, key: str) -> bool:
@@ -445,40 +465,41 @@ class SoloPage(QWidget):
             self.rows[k].show_last('正在帮忙' if on else self.topics[k].hint, 'blue' if on else 'dim')
         busy = self.controller.active
         mine = busy and key in (self.job, self.waiting)
-        stopping = self.page.start_btn.text() == '正在停止…'
+        stopping = self.page.start_btn.text() == t('common.stopping')
         self.stop_btn.setVisible(mine)
         self.stop_btn.setEnabled(mine and not stopping)
         if topic.helper:
             on = self.helper_on(key)
-            self.plan_lbl.setText('正在帮忙' if on else '现在停着')
-            self.note_lbl.setText('游戏里按 F8 可以随时停下，要接着用就再点「开始」。')
+            self.plan_lbl.setText(t('solo.status.helping') if on else t('solo.status.idle'))
+            self.note_lbl.setText(t('solo.note.helper'))
             if mine:
-                self._button('正在启动…', None, 'dark', False)
+                self._button(t('common.starting'), None, 'dark', False)
             elif busy:
                 self._busy_elsewhere()
             elif on:
-                self._button('停止', Icon.PAUSE_BOLD, 'red', True)
+                self._button(t('common.stop'), Icon.PAUSE_BOLD, 'red', True)
             else:
-                self._button('开始', Icon.PLAY_SOLID, 'main', True)
+                self._button(t('common.start'), Icon.PLAY_SOLID, 'main', True)
             return
         self.plan_lbl.setText(self.page.summary_of(key))
         spends = catalog.BY_ID[key].spends
-        cost = f'会消耗{SPENDS[spends]}。' if spends in SPENDS else ''
-        again = '今天做过了，再点会从头再做一次。' if key in self.done else ''
-        self.note_lbl.setText((again + cost) or '做完留在游戏里。')
+        spend_key = {'energy': 'dragon.spend.energy', 'idle': 'dragon.spend.idle', 'gift': 'dragon.spend.gift'}.get(spends, '')
+        cost = t('solo.note.spends', resource=t(spend_key)) if spend_key else ''
+        again = t('solo.note.done_again') if key in self.done else ''
+        self.note_lbl.setText((again + cost) or t('solo.note.stay'))
         if mine:
             paused = self.controller.paused
-            self._button('正在停止…' if stopping else '继续' if paused else '暂停',
+            self._button(t('common.stopping') if stopping else t('common.resume') if paused else t('common.pause'),
                          Icon.PLAY_SOLID if paused else Icon.PAUSE_BOLD, 'green' if paused else 'dark', not stopping)
         elif busy:
             self._busy_elsewhere()
         else:
-            self._button('再做一次' if key in self.done else '开始', Icon.PLAY_SOLID, 'main', True)
+            self._button(t('common.run_again') if key in self.done else t('common.start'), Icon.PLAY_SOLID, 'main', True)
 
     def _busy_elsewhere(self):
-        name = self.topics[self.job or self.waiting].name if self.job or self.waiting else '一条龙'
-        self.note_lbl.setText(f'「{name}」正在做，等它做完或停下再开始。')
-        self._button('开始', Icon.PLAY_SOLID, 'main', False)
+        name = tr_text(self.topics[self.job or self.waiting].name) if self.job or self.waiting else t('nav.dragon')
+        self.note_lbl.setText(t('solo.note.busy', name=name))
+        self._button(t('common.start'), Icon.PLAY_SOLID, 'main', False)
 
     def _button(self, text: str, symbol, tone: str, on: bool):
         self.go_btn.setText(text)
@@ -606,7 +627,11 @@ class SoloPage(QWidget):
     def power_title(self) -> str:
         """侧边栏最下面那块牌子上写什么；空的就藏起来。"""
         on = [k for k in HELPERS if self.helper_on(k)]
-        return '停止' + self.topics[on[0]].name if on else ''
+        if not on:
+            return ''
+        key = on[0]
+        name = t(f'solo.helper.{key}.name', default=self.topics[key].name)
+        return t('solo.power.stop_helper', name=name)
 
     def follow_helpers(self):
         """帮手可能是按 F8 停的，也可能是它自己停的，在这里收尾。"""

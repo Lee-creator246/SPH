@@ -245,8 +245,9 @@ class RealToolbox:
             if value is not None:
                 account.note(key, value)
         items = [(i.id, i.enabled and i.id not in game.ctx.today, i.params) for i in getattr(self.queue, 'items', ())]
+        hotel_done = account.hotel_points() == stamina.HOTEL_LIMIT and account.hotel_claimed()
         lines, skip = stamina.plan_today(found.energy, found.idle, account.weekly_done(), account.today(), items,
-                                         found if found.score is not None else None)
+                                         found if found.score is not None else None, hotel_done=hotel_done)
         for line in filter(None, (*lines, stamina.hotel_line(account.hotel_points()))):
             note('今日计划 · ' + line)
         if found.energy is None and found.idle is None:

@@ -173,8 +173,6 @@ class Training:
         if pages.recognize(cur) == 'world' and prompt(cur, '开启历练') and sign(cur):
             return open_here()
 
-        open_card(game, plan.group, plan.name)
-
         def opened(page: Page) -> str:
             if pages.recognize(page) == 'trial':
                 return 'trial'
@@ -183,43 +181,48 @@ class Training:
             if page.has('^快速移动$', PANEL):
                 return 'move'
             return 'locked' if page.has('追踪', PANEL) else ''
-        where = game.wait(opened, 4.)
-        if not where and game.look().has('探索度'):       # 地图开了，但右边没展开：点中间的图钉
-            game.hit(lambda page: (640, 360))
-            where = game.wait(opened, 4.)
-        if where == 'trial':
-            return where
-        pinned = False
-        if where == 'pin':
-            game.press_word('^(确认|确定|前往|快速移动)$', PIN_BUTTONS,
-                            lambda page: pages.recognize(page) != 'pin' and not page.has('思维图钉'), '确认思维图钉')
-            pinned = True
-            after_pin = game.wait(lambda page: pages.recognize(page) in ('trial', 'world') and pages.recognize(page)
-                                  or ('move' if page.has('^快速移动$', PANEL) else ''), 10.)
-            if after_pin == 'trial':
-                return 'trial'
-            if after_pin == 'move':
-                where = 'move'
-            elif after_pin != 'world':
-                if not game.wait_page('world', 60.):
-                    raise Stuck('确认思维图钉后没有回到大世界')
-        if where == 'move':
-            game.press_word('^快速移动$', PANEL, lambda page: not page.has('^快速移动$', PANEL), '快速移动')
-            if not game.wait_page('world', 60.):
-                raise Stuck('传送后没有回到大世界')
-        elif not pinned:
-            game.home()
-            raise Stuck(f'「{plan.name}」的传送点还没解锁，请先手动跑到入口一次')
-        game.pause_for(1.)
 
-        finder = (lambda page: sign(page) or find_picture(page, 'quest_mark', .72)) if pinned else sign
-        got = walk_to(game, finder, lambda page: 'claim' if prompt(page, '领取奖励') else 'open' if prompt(page, '开启历练') else '',
-                      search=pinned)
-        if not got:
-            raise Stuck(f'没能走到「{plan.name}」的入口')
-        if got == 'claim':
-            return got
-        return open_here()
+        for attempt in range(2):
+            open_card(game, plan.group, plan.name)
+            where = game.wait(opened, 4.)
+            if not where and game.look().has('探索度'):       # 地图开了，但右边没展开：点中间的图钉
+                game.hit(lambda page: (640, 360))
+                where = game.wait(opened, 4.)
+            if where == 'trial':
+                return where
+            pinned = False
+            if where == 'pin':
+                game.press_word('^(确认|确定|前往|快速移动)$', PIN_BUTTONS,
+                                lambda page: pages.recognize(page) != 'pin' and not page.has('思维图钉'), '确认思维图钉')
+                pinned = True
+                after_pin = game.wait(lambda page: pages.recognize(page) in ('trial', 'world') and pages.recognize(page)
+                                      or ('move' if page.has('^快速移动$', PANEL) else ''), 10.)
+                if after_pin == 'trial':
+                    return 'trial'
+                if after_pin == 'move':
+                    where = 'move'
+                elif after_pin != 'world':
+                    if not game.wait_page('world', 60.):
+                        raise Stuck('确认思维图钉后没有回到大世界')
+            if where == 'move':
+                game.press_word('^快速移动$', PANEL, lambda page: not page.has('^快速移动$', PANEL), '快速移动')
+                if not game.wait_page('world', 60.):
+                    raise Stuck('传送后没有回到大世界')
+            elif not pinned:
+                game.home()
+                raise Stuck(f'「{plan.name}」的传送点还没解锁，请先手动跑到入口一次')
+            game.pause_for(1.)
+
+            finder = (lambda page: sign(page) or find_picture(page, 'quest_mark', .72)) if pinned else sign
+            got = walk_to(game, finder, lambda page: 'claim' if prompt(page, '领取奖励') else 'open' if prompt(page, '开启历练') else '',
+                          steps=20, search=pinned)
+            if got:
+                if got == 'claim':
+                    return got
+                return open_here()
+            if attempt == 0:
+                game.ctx.note(f'没走到「{plan.name}」入口，重新传送一次')
+        raise Stuck(f'没能走到「{plan.name}」的入口')
 
     # ---- 详情页 ----
     def enough(self, energy: int) -> bool:
@@ -270,18 +273,20 @@ class Training:
 
     def reach_reward(self) -> None:
         game = self.game
-        if game.where()[0] == 'claim_energy':
+        now, page = game.where()
+        if now == 'claim_energy':
             return
-        is_weekly = self.plan.group == '重案回顾'
-        can_reenter = bool(self.plan.group and not is_weekly)
-        finder = (lambda page: reward_mark(page) or _weekly_beacon(page)) if is_weekly else reward_mark
-        found = walk_to(game, finder, lambda page: prompt(page, '领取奖励'), steps=18 if can_reenter else 60)
-        if not found and can_reenter:
-            game.ctx.note('没直接走到领奖点，重新传送到副本入口定位')
-            if self.travel() != 'claim':
-                raise Stuck('重新传送到副本入口后没看到领奖点，请手动领一下')
-        elif not found:
-            raise Stuck('打赢了，但没能走到领奖的地方，请手动领一下')
+        if not prompt(page, '领取奖励'):
+            is_weekly = self.plan.group == '重案回顾'
+            can_reenter = bool(self.plan.group and not is_weekly)
+            if can_reenter:
+                game.ctx.note('打完了，重新传送到副本入口定位领奖')
+                if self.travel() != 'claim':
+                    raise Stuck('重新传送到副本入口后没看到领奖点，请手动领一下')
+            else:
+                finder = (lambda p: reward_mark(p) or _weekly_beacon(p)) if is_weekly else reward_mark
+                if not walk_to(game, finder, lambda p: prompt(p, '领取奖励'), steps=60):
+                    raise Stuck('打赢了，但没能走到领奖的地方，请手动领一下')
         game.until(lambda page: game.tap('f'), lambda page: pages.recognize(page) == 'claim_energy', '打开领奖')
 
     unit = 0                                # 领过的这一局，一份是多少

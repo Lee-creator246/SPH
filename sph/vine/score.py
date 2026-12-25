@@ -14,6 +14,8 @@ from functools import cached_property
 RANKS = '23456789TJQKA'
 SUITS = 'YBRG'
 DECK = tuple(rank + suit for rank in RANKS for suit in SUITS)
+DECK_NO_FACE = tuple(rank + suit for rank in '23456789TA' for suit in SUITS)
+DECK_MOON_FEATHER = tuple(rank + suit for _ in range(2) for rank in RANKS for suit in 'YG')
 VALUES = {rank: number for number, rank in enumerate(RANKS, 2)}
 POINTS = {rank: 11 if rank == 'A' else min(number, 10) for rank, number in VALUES.items()}
 # 每种牌型一级时的传闻、可信度（游戏里的牌型表）
@@ -27,12 +29,49 @@ TWINS = frozenset(('双发', '三二互证'))
 TRIPLES = frozenset(('三方', '三二互证', '四家族'))
 SUIT_CARDS = {'金月之冠': 'Y', '霜雪之冠': 'B', '血蔷之冠': 'R', '长风之冠': 'G'}
 PER_CARD = frozenset(('储君之冠', '偶合之冠', '首秀', '上流阶层', '加冕', '奇巧之冠', *SUIT_CARDS))
+FACE_KNOWERS = frozenset(('首秀', '上流阶层', '加冕', '安可'))
 EVEN, ODD, FACE = '2468T', '3579A', 'JQK'
 # 拉格：提升哪种牌型，加多少传闻、多少可信度（游戏内说明，2026-12-17 录像）
 LAGERS = {'完美拉格': ('族中秘闻', 40, 5), '四彩拉格': ('四家族', 40, 4), '烟熏拉格': ('三二互证', 25, 3),
           '同心拉格': ('同族', 15, 3), '五月拉格': ('连环', 30, 3), '三花拉格': ('三方', 20, 2),
           '双料拉格': ('双发', 20, 2), '琥珀拉格': ('成对', 15, 2), '孤独拉格': ('散证', 10, 2)}
 STEP = {hand: chips for hand, chips, _ in LAGERS.values()}
+
+
+@dataclass(frozen=True)
+class DeckProfile:
+    """对手专属牌堆模型。"""
+    key: str
+    rival_id: int | None
+    deck: tuple[str, ...]
+    avoid_knowers: frozenset[str] = frozenset()
+    pair_freq_mult: float = 1.0
+    flush_freq_mult: float = 1.0
+
+
+DECK_PROFILES: dict[str, DeckProfile] = {
+    'standard': DeckProfile('standard', None, DECK),
+    'lauren': DeckProfile('lauren', 3, DECK_NO_FACE, FACE_KNOWERS, pair_freq_mult=1.15),
+    'kurati': DeckProfile('kurati', 6, DECK_MOON_FEATHER, frozenset(('霜雪之冠', '血蔷之冠', '同盟')),
+                          flush_freq_mult=1.40),
+}
+
+
+def deck_profile(rival_id: int | None = None, text: str = '') -> DeckProfile:
+    """按对手编号或关卡说明识别专属牌堆；无法确认时回退标准 52 张牌堆。"""
+    if rival_id == 3 or any(token in text for token in ('劳伦', '没有人物传闻', '无人物传闻', '不含人物')):
+        return DECK_PROFILES['lauren']
+    if rival_id == 6 or '库拉蒂' in text or ('月牙' in text and '羽毛' in text and '26' in text):
+        return DECK_PROFILES['kurati']
+    return DECK_PROFILES['standard']
+
+
+SCORED_KNOWERS = frozenset(PER_CARD) | frozenset((
+    '穷途之冠', '节俭', '同谋', '双子之冠', '双射之冠', '孪生之冠', '默契之冠', '镜中之冠',
+    '三位之冠', '众者之冠', '二进之冠', '同乐之冠', '血亲之冠', '亲与爱', '顺与从', '流淌之冠',
+    '承继之冠', '节律之冠', '最后一战', '饱和集', '弃子之冠', '孤行之冠', '稳定结构', '互斥集',
+    '公信之冠', '高等教育', '同盟', '跳跃', '辐射', '奇数至上', '偶数至上', '安可', '苦修',
+))
 
 
 @dataclass(frozen=True)
@@ -55,10 +94,19 @@ class Table:
     upgrades: int = 0
     discards: int = 0
     last_play: bool = False
+    deck_key: str = 'standard'
 
     @cached_property
     def names(self):
         return frozenset(k.name for k in self.knowers)
+
+    @cached_property
+    def profile(self) -> DeckProfile:
+        return DECK_PROFILES.get(self.deck_key, DECK_PROFILES['standard'])
+
+    @cached_property
+    def deck(self) -> tuple[str, ...]:
+        return self.profile.deck
 
 
 @dataclass(frozen=True)
@@ -218,3 +266,98 @@ def grow(knowers, cards, result):
 def rest(knowers, discards):
     """回合结束时攒的加成：苦修在剩余弃牌不少于 3 次时 +0.3 倍。"""
     return tuple(replace(k, trained=k.trained + .3) if k.name == '苦修' and discards >= 3 else k for k in knowers)
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """出牌后分数对账结果。"""
+    matched: bool
+    predicted: int
+    actual: int
+    table: Table
+    note: str = ''
+    calibrated_index: int | None = None
+
+
+_CLEAN_TIMES = (1.2, 1.25, 1.3, 1.4, 1.5, 1.6, 1.75, 1.8, 2.0, 2.25, 2.5, 3.0, 3.5, 4.0)
+
+
+def _with_knower(table: Table, index: int, updated: Knower) -> Table:
+    knowers = list(table.knowers)
+    knowers[index] = updated
+    return replace(table, knowers=tuple(knowers))
+
+
+def reconcile_play(cards, table: Table, actual_delta: int) -> Reconciliation:
+    """用实测单手得分增量反推并校准未知知情者的加成或遗漏的附加效果；推不出来时不改模型。"""
+    pred = evaluate(cards, table).score
+    if actual_delta <= 0 or actual_delta == pred:
+        return Reconciliation(actual_delta == pred, pred, actual_delta, table)
+
+    unknown_idx = [i for i, k in enumerate(table.knowers) if not k.name or k.name not in SCORED_KNOWERS]
+    if len(unknown_idx) == 1:
+        idx = unknown_idx[0]
+        target = table.knowers[idx]
+        # 1) 尝试反推整数可信度加成（+mult）
+        # 粗估当前 chips：用 pred / mult_approx 或直接用增量反算
+        base_plus_1m = evaluate(cards, _with_knower(table, idx, replace(target, mult=target.mult + 1))).score
+        step_m = base_plus_1m - pred
+        if step_m > 0:
+            diff = actual_delta - pred
+            est_m = round(diff / step_m)
+            for dm in (est_m, est_m - 1, est_m + 1):
+                if 0 < dm <= 200:
+                    cand = _with_knower(table, idx, replace(target, mult=target.mult + dm))
+                    if evaluate(cards, cand).score == actual_delta:
+                        label = target.name or f'第{idx + 1}格未知知情者'
+                        return Reconciliation(True, pred, actual_delta, cand,
+                                              f'按实测分差校准「{label}」：可信度+{dm}', idx)
+        # 2) 尝试反推整数传闻加成（+chips）
+        base_plus_1c = evaluate(cards, _with_knower(table, idx, replace(target, chips=target.chips + 1))).score
+        step_c = base_plus_1c - pred
+        if step_c > 0:
+            diff = actual_delta - pred
+            est_c = round(diff / step_c)
+            for dc in (est_c, est_c - 1, est_c + 1):
+                if 0 < dc <= 500:
+                    cand = _with_knower(table, idx, replace(target, chips=target.chips + dc))
+                    if evaluate(cards, cand).score == actual_delta:
+                        label = target.name or f'第{idx + 1}格未知知情者'
+                        return Reconciliation(True, pred, actual_delta, cand,
+                                              f'按实测分差校准「{label}」：传闻+{dc}', idx)
+        # 3) 尝试反推倍率加成（*times）
+        if pred > 0 and actual_delta > pred:
+            ratio = actual_delta / pred
+            candidates = [t for t in _CLEAN_TIMES if abs(t - target.times * ratio) <= 0.08]
+            rounded_ratio = round(target.times * ratio, 2)
+            if 1.05 <= rounded_ratio <= 5.0 and rounded_ratio not in candidates:
+                candidates.append(rounded_ratio)
+            for times in candidates:
+                if times <= target.times:
+                    continue
+                cand = _with_knower(table, idx, replace(target, times=times))
+                if abs(evaluate(cards, cand).score - actual_delta) <= 1:
+                    label = target.name or f'第{idx + 1}格未知知情者'
+                    return Reconciliation(True, pred, actual_delta, cand,
+                                          f'按实测分差校准「{label}」：可信度x{times:g}', idx)
+
+    # 4) 若所有知情者均已知，检查是否恰好漏读了某一张的标准附加效果（恐惧+50 / 狡猾+10 / 愉悦x1.5）
+    if not unknown_idx and table.knowers:
+        matches = []
+        for idx, k in enumerate(table.knowers):
+            if k.chips == 0 and k.mult == 0 and k.times == 1.0:
+                for label, updated in (
+                    ('传闻+50', replace(k, chips=50)),
+                    ('可信度+10', replace(k, mult=10)),
+                    ('可信度x1.5', replace(k, times=1.5)),
+                ):
+                    cand = _with_knower(table, idx, updated)
+                    if abs(evaluate(cards, cand).score - actual_delta) <= 1:
+                        matches.append((idx, label, cand))
+        if len(matches) == 1:
+            idx, label, cand = matches[0]
+            return Reconciliation(True, pred, actual_delta, cand,
+                                  f'按实测分差补全「{table.knowers[idx].name}」附加效果：{label}', idx)
+
+    return Reconciliation(False, pred, actual_delta, table,
+                          f'预计涨分 {pred}，实际 {actual_delta}，未找到唯一校准项')

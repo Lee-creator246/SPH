@@ -198,6 +198,12 @@ class NavItem(Button):
         row.addWidget(self.caption, 1)
         self.toggled.connect(self.recolor)
 
+    def set_title(self, title: str):
+        self.caption.setText(title)
+        self.setAccessibleName(title)
+        if not self.caption.isVisible():
+            self.setToolTip(title)
+
     def fit(self, folded: bool):
         self.caption.setVisible(not folded)
         self.layout().setContentsMargins(*((0, 0, 0, 0) if folded else (18, 0, 30, 0)))

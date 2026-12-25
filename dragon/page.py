@@ -10,7 +10,8 @@ import time
 
 from PySide6.QtCore import QRectF, QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QApplication, QFrame, QGridLayout, QListWidget, QMessageBox, QStackedWidget, QWidget
+from PySide6.QtWidgets import (QApplication, QFrame, QGridLayout, QInputDialog, QListWidget, QMessageBox,
+                               QStackedWidget, QWidget)
 from qfluentwidgets import FluentIcon as Icon, isDarkTheme
 
 from .kit import (Button, Check, Choice, Glyph, Number, caption, colors, font, label, layout, rule, scroll,
@@ -19,10 +20,41 @@ from .kit import (Button, Check, Choice, Glyph, Number, caption, colors, font, l
 from . import catalog, paths, skin, store
 from .cli import Options
 from .contracts import QueueConfig, QueueItem, Status
+from .i18n import t, tr_text
 from .journal import open_folder
+from .profiles import ProfileManager
 
 
 SPENDS = {'energy': '体力', 'idle': '空闲行程', 'gift': '礼物'}
+_SPEND_KEYS = {'energy': 'dragon.spend.energy', 'idle': 'dragon.spend.idle', 'gift': 'dragon.spend.gift'}
+
+
+def _step_name(spec: catalog.StepSpec) -> str:
+    return t(f'step.{spec.id}.name', default=spec.name)
+
+
+def _step_hint(spec: catalog.StepSpec) -> str:
+    return t(f'step.{spec.id}.hint', default=spec.hint)
+
+
+def _param_label(step_id: str, p: catalog.Param) -> str:
+    return t(f'param.{step_id}.{p.key}', default=p.label)
+
+
+def _param_hint(step_id: str, p: catalog.Param) -> str:
+    return t(f'param.{step_id}.{p.key}.hint', default=p.hint) if p.hint else ''
+
+
+def _choice_text(step_id: str, p: catalog.Param, choice_val, fallback: str) -> str:
+    if p.key in ('tier', 'weekly_tier') and isinstance(choice_val, int):
+        return t(f'param.tier.{choice_val}', default=fallback)
+    if p.key == 'difficulty' and choice_val == 0:
+        return t('param.tier.0', default=fallback)
+    if choice_val == '':
+        return t('common.unset', default=fallback)
+    if isinstance(choice_val, str):
+        return t(f'param.{step_id}.{p.key}.{choice_val}', default=tr_text(fallback))
+    return tr_text(fallback)
 
 
 def _is_fake_mode() -> bool:
@@ -59,16 +91,18 @@ def _normalize_config(cfg: QueueConfig) -> QueueConfig:
 def _format_summary(spec: catalog.StepSpec, params: dict) -> str:
     """根据步骤定义与当前参数自动生成一行摘要。"""
     if not spec.params:
-        return spec.hint
+        return _step_hint(spec)
     parts = []
     has_claim = any(p.key == 'claim' and p.kind == 'bool' for p in spec.params)
     claim_on = bool(params.get('claim', False)) if has_claim else True
     for p in spec.params:
         val = params.get(p.key, p.default)
+        p_label = _param_label(spec.id, p)
         if p.kind == 'choice':
             if val == '':
                 continue
-            text = dict(p.choices).get(val, str(val))
+            raw_text = dict(p.choices).get(val, str(val))
+            text = _choice_text(spec.id, p, val, raw_text)
             if val == p.default and p.key == 'tier':
                 continue
             if ' · ' in text:
@@ -77,15 +111,15 @@ def _format_summary(spec: catalog.StepSpec, params: dict) -> str:
         elif p.kind == 'int':
             if p.key == 'budget' and has_claim and not claim_on:
                 continue
-            parts.append(f'{p.label} {val}')
+            parts.append(f'{p_label} {val}')
         elif p.kind == 'bool':
             if p.key == 'claim':
-                parts.append('领取奖励（消耗空闲行程）' if val else '不领奖')
+                parts.append(t('dragon.summary.claim_on') if val else t('dragon.summary.claim_off'))
             elif val and not p.default:
-                parts.append(p.label)
+                parts.append(p_label)
             elif not val and p.default:
-                parts.append(f'关闭{p.label}')
-    return ' · '.join(parts) if parts else spec.hint
+                parts.append(t('dragon.summary.disable_prefix', label=p_label))
+    return ' · '.join(parts) if parts else _step_hint(spec)
 
 
 def _record_state(rec) -> tuple[str, bool]:
@@ -120,12 +154,12 @@ class TaskRow(QFrame):
         self.setFixedHeight(self.HEIGHT)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName(f'{spec.name} 设置')
+        self.setAccessibleName(f'{_step_name(spec)} {t("nav.settings")}')
 
         row = layout(self, True, (12, 6, 17, 6), 8)
         self.check = skin.Tick(bool(item.enabled))
-        self.check.setAccessibleName(f'启用 {spec.name}')
-        self.check.setToolTip('取消勾选：这次先不做，还留在清单里')
+        self.check.setAccessibleName(_step_name(spec))
+        self.check.setToolTip(t('dragon.row.enable_tip'))
         self.check.toggled.connect(lambda checked: self.page._on_toggle_step(self.step_id, checked))
         row.addWidget(self.check)
 
@@ -135,7 +169,7 @@ class TaskRow(QFrame):
         row.addWidget(self.num_lbl)
         texts = layout(None, gap=1)
         texts.setAlignment(Qt.AlignVCenter)
-        self.name_lbl = label(spec.name, 15, elide=True)
+        self.name_lbl = label(_step_name(spec), 15, elide=True)
         self.name_lbl.setFont(font(15, True, serif=True))
         texts.addWidget(self.name_lbl)
         self.summary_lbl = label(_format_summary(spec, item.params), 12, ink='dim', elide=True)
@@ -147,10 +181,21 @@ class TaskRow(QFrame):
         self.status_lbl.setFixedHeight(22)
         row.addWidget(self.status_lbl, 0, Qt.AlignVCenter)
         self.drop_btn = skin.Cross()
-        self.drop_btn.setAccessibleName(f'移出 {spec.name}')
-        self.drop_btn.setToolTip('移出清单（设置会留着，随时能加回来）')
+        self.drop_btn.setAccessibleName(_step_name(spec))
+        self.drop_btn.setToolTip(t('dragon.row.drop_tip'))
         self.drop_btn.clicked.connect(lambda: self.page.drop(self.step_id))
         row.addWidget(self.drop_btn, 0, Qt.AlignVCenter)
+
+    def retranslate(self):
+        name = _step_name(self.spec)
+        self.setAccessibleName(f'{name} {t("nav.settings")}')
+        self.name_lbl.setText(name)
+        self.check.setToolTip(t('dragon.row.enable_tip'))
+        self.drop_btn.setToolTip(t('dragon.row.drop_tip'))
+        if self.state in ('wait', 'ok'):
+            self.summary_lbl.setText(self.page.summary_of(self.step_id))
+        if self.status_lbl.text():
+            self.status_lbl.setText(tr_text(self.status_lbl.text()))
 
     # 状态 ----------------------------------------------------------------
     def set_status(self, state: str, text: str, tone: str = 'dim', detail: str = ''):
@@ -247,6 +292,10 @@ class TaskPanel(QWidget):
         self.slim = slim
         self._locked = False
         self.param_widgets: dict[str, QWidget] = {}
+        self._param_labels: dict[str, tuple[object, object, catalog.Param]] = {}
+        self.banner = None
+        self.intro_lbl = None
+        self.no_params_lbl = None
 
         root = layout(self, margins=(0, 0, 0, 0) if slim else (24, 16, 14, 14), gap=10)
         self.up_btn = self.down_btn = self.default_btn = None
@@ -262,46 +311,56 @@ class TaskPanel(QWidget):
             self._build_form(item)
         else:
             self.form.addSpacing(10)
-            self.form.addWidget(caption('这个任务没有要调的设置。'))
+            self.no_params_lbl = caption(t('dragon.panel.no_params'))
+            self.form.addWidget(self.no_params_lbl)
         self._sync_dependencies(item.params)
         self.apply_theme()
+
+    def _intro_text(self) -> str:
+        spec = self.spec
+        hint = _step_hint(spec)
+        intro = f'{hint}。' if hint and hint[-1] not in '。！？.!' else f'{hint} ' if hint and hint[-1] in '.!' else hint
+        spends = t('dragon.panel.spends', resource=t(_SPEND_KEYS[spec.spends])) if spec.spends in _SPEND_KEYS else ''
+        limit = t('dragon.panel.timeout', minutes=spec.timeout_min)
+        return f'{intro}{spends}{limit}'
 
     def _build_head(self, root):
         spec, page = self.spec, self.page
         if spec.params:
-            self.default_btn = Button('secondary', '恢复默认', Icon.RETURN, lambda: page.restore_defaults(self.step_id), 30)
-            self.default_btn.setToolTip('只恢复这个任务的设置，不影响勾选和顺序')
+            self.default_btn = Button('secondary', t('common.restore_default'), Icon.RETURN,
+                                      lambda: page.restore_defaults(self.step_id), 30)
+            self.default_btn.setToolTip(t('dragon.panel.restore_tip'))
         self.fail_wrap = QFrame()
         self.fail_wrap.setObjectName('dragonFailBar')
         self.fail_wrap.hide()
         if self.slim:
             return
         head = layout(None, True, gap=8)
-        head.addWidget(skin.Banner(spec.name, skin.english(spec.id)), 1)
+        self.banner = skin.Banner(_step_name(spec), skin.english(spec.id))
+        head.addWidget(self.banner, 1)
         self.up_btn = Button('small', '', Icon.UP, lambda: page._move_step(self.step_id, -1), 30)
         self.down_btn = Button('small', '', Icon.DOWN, lambda: page._move_step(self.step_id, 1), 30)
-        for btn, text in ((self.up_btn, '上移'), (self.down_btn, '下移')):
+        for btn, key in ((self.up_btn, 'common.move_up'), (self.down_btn, 'common.move_down')):
+            action = t(key)
             btn.setFixedWidth(30)
-            btn.setToolTip(f'{text}（也可以在左边直接拖动）')
-            btn.setAccessibleName(f'{text} {spec.name}')
+            btn.setToolTip(t('dragon.panel.move_tip', action=action))
+            btn.setAccessibleName(f'{action} {_step_name(spec)}')
             head.addWidget(btn)
         if self.default_btn is not None:
             head.addWidget(self.default_btn)
         head.addSpacing(10)
         root.addLayout(head)
 
-        intro = f'{spec.hint}。' if spec.hint and spec.hint[-1] not in '。！？' else spec.hint
-        spends = f'消耗{SPENDS[spec.spends]}。' if spec.spends in SPENDS else ''
-        limit = f'最多做 {spec.timeout_min} 分钟，超时算失败，接着做下一项。'
-        root.addWidget(caption(f'{intro}{spends}{limit}'))
+        self.intro_lbl = caption(self._intro_text())
+        root.addWidget(self.intro_lbl)
 
         # 失败原因与单项重做条（默认隐藏）
         fail_row = layout(self.fail_wrap, True, (12, 8, 10, 8), 10)
         fail_row.addWidget(Glyph(Icon.INFO, 'danger', 15), 0, Qt.AlignVCenter)
         self.fail_reason_lbl = label('', 13, ink='danger', wrap=True)
         fail_row.addWidget(self.fail_reason_lbl, 1, Qt.AlignVCenter)
-        self.retry_btn = Button('secondary', '只重做这一项', Icon.SYNC, lambda: page.run_one(self.step_id), 30)
-        self.retry_btn.setAccessibleName(f'只重做 {spec.name}')
+        self.retry_btn = Button('secondary', t('common.retry_one'), Icon.SYNC, lambda: page.run_one(self.step_id), 30)
+        self.retry_btn.setAccessibleName(f'{t("common.retry_one")} {_step_name(spec)}')
         fail_row.addWidget(self.retry_btn, 0, Qt.AlignVCenter)
         root.addWidget(self.fail_wrap)
 
@@ -327,10 +386,11 @@ class TaskPanel(QWidget):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(8)
         for n, p in enumerate(group):
-            box = Check(p.label)
+            box = Check(_param_label(self.step_id, p))
             box.setChecked(bool(values.get(p.key, p.default)))
             box.toggled.connect(lambda v, k=p.key: self.page._on_param_changed(self.step_id, k, bool(v)))
             self.param_widgets[p.key] = box
+            self._param_labels[p.key] = (box, None, p)
             grid.addWidget(box, *divmod(n, 2 if self.slim else 3))
         self.form.addLayout(grid)
 
@@ -338,9 +398,13 @@ class TaskPanel(QWidget):
         # 从属的设置（例如「优先周本」下面的周本、难度）往里缩一点
         row = layout(None, True, (18 if self._parent_of(p) else 0, 11, 0, 11), 14)
         texts = layout(None, gap=3)
-        texts.addWidget(label(p.label, 14, True, wrap=self.slim))
+        title_lbl = label(_param_label(self.step_id, p), 14, True, wrap=self.slim)
+        texts.addWidget(title_lbl)
+        hint_lbl = None
         if p.hint:
-            texts.addWidget(label(p.hint, 12, ink='dim', wrap=True))
+            hint_lbl = label(_param_hint(self.step_id, p), 12, ink='dim', wrap=True)
+            texts.addWidget(hint_lbl)
+        self._param_labels[p.key] = (title_lbl, hint_lbl, p)
         stacked = self.slim and p.kind == 'choice'     # 窄栏里下拉框放到说明下面，占满一行
         if stacked:
             row = layout(None, margins=(row.contentsMargins().left(), 11, 0, 11), gap=8)
@@ -349,7 +413,7 @@ class TaskPanel(QWidget):
             row.addLayout(texts, 1)
         change = self.page._on_param_changed
         if p.kind == 'bool':
-            widget = toggle(bool(value), f'{self.spec.name} · {p.label}')
+            widget = toggle(bool(value), f'{_step_name(self.spec)} · {_param_label(self.step_id, p)}')
             widget.checkedChanged.connect(lambda v, k=p.key: change(self.step_id, k, bool(v)))
         elif p.kind == 'int':
             widget = Number()
@@ -369,15 +433,46 @@ class TaskPanel(QWidget):
         elif p.kind == 'choice':
             widget = Choice()
             for choice_val, text in p.choices:
-                widget.addItem(text, userData=choice_val)
+                widget.addItem(_choice_text(self.step_id, p, choice_val, text), userData=choice_val)
             widget.setCurrentIndex(self._choice_index(p, value))
             widget.currentIndexChanged.connect(lambda _i, w=widget, k=p.key: change(self.step_id, k, w.currentData()))
         else:
             widget = label(str(value), 12, ink='dim')
-        widget.setAccessibleName(f'{self.spec.name} · {p.label}')
+        widget.setAccessibleName(f'{_step_name(self.spec)} · {_param_label(self.step_id, p)}')
         self.param_widgets[p.key] = widget
         row.addWidget(widget, 0, Qt.AlignTop if stacked else Qt.AlignVCenter)
         self.form.addLayout(row)
+
+    def retranslate(self):
+        name = _step_name(self.spec)
+        if self.banner is not None:
+            self.banner.set_text(name)
+        if self.intro_lbl is not None:
+            self.intro_lbl.setText(self._intro_text())
+        if self.no_params_lbl is not None:
+            self.no_params_lbl.setText(t('dragon.panel.no_params'))
+        if self.default_btn is not None:
+            self.default_btn.setText(t('common.restore_default'))
+            self.default_btn.setToolTip(t('dragon.panel.restore_tip'))
+        if self.up_btn is not None:
+            self.up_btn.setToolTip(t('dragon.panel.move_tip', action=t('common.move_up')))
+        if self.down_btn is not None:
+            self.down_btn.setToolTip(t('dragon.panel.move_tip', action=t('common.move_down')))
+        if not self.slim:
+            self.retry_btn.setText(t('common.retry_one'))
+        item = self.page._item(self.step_id)
+        for key, (title_widget, hint_lbl, p) in self._param_labels.items():
+            title_widget.setText(_param_label(self.step_id, p))
+            if hint_lbl is not None:
+                hint_lbl.setText(_param_hint(self.step_id, p))
+            if p.kind == 'choice':
+                w = self.param_widgets[key]
+                val = item.params.get(key, p.default)
+                with QSignalBlocker(w):
+                    w.clear()
+                    for choice_val, text in p.choices:
+                        w.addItem(_choice_text(self.step_id, p, choice_val, text), userData=choice_val)
+                    w.setCurrentIndex(self._choice_index(p, val))
 
     @staticmethod
     def _choice_index(p: catalog.Param, value) -> int:
@@ -429,7 +524,7 @@ class TaskPanel(QWidget):
             self.retry_btn.setEnabled(not busy)
 
     def show_failure(self, reason: str, busy: bool):
-        self.fail_reason_lbl.setText(f'失败原因：{reason or "未说明原因"}')
+        self.fail_reason_lbl.setText(t('dragon.panel.fail_reason', reason=reason or t('dragon.panel.fail_unknown')))
         self.retry_btn.setEnabled(not busy)
         self.fail_wrap.show()
 
@@ -450,7 +545,8 @@ class AddPanel(QWidget):
         self.page = page
         self.cards: dict[str, QWidget] = {}
         root = layout(self, margins=(24, 16, 14, 14), gap=10)
-        root.addWidget(skin.Banner('添加任务', 'Add'))
+        self.banner = skin.Banner(t('dragon.heading.add_task'), 'Add')
+        root.addWidget(self.banner)
         self.intro = caption('')
         root.addWidget(self.intro)
         rule(root)
@@ -464,14 +560,18 @@ class AddPanel(QWidget):
             card = surface('inset')
             row = layout(card, True, (16, 11, 12, 11), 12)
             texts = layout(None, gap=3)
-            name = label(spec.name, 15)
+            name = label(_step_name(spec), 15)
             name.setFont(font(15, True, serif=True))
             texts.addWidget(name)
-            texts.addWidget(caption(spec.hint))
+            hint_lbl = caption(_step_hint(spec))
+            texts.addWidget(hint_lbl)
             row.addLayout(texts, 1)
-            add = Button('secondary', '添加', Icon.ADD, lambda _=False, sid=spec.id: page.add(sid), 32)
-            add.setAccessibleName(f'添加 {spec.name}')
+            add = Button('secondary', t('common.add'), Icon.ADD, lambda _=False, sid=spec.id: page.add(sid), 32)
+            add.setAccessibleName(f'{t("common.add")} {_step_name(spec)}')
             row.addWidget(add, 0, Qt.AlignVCenter)
+            card.spec = spec
+            card.name_lbl = name
+            card.hint_lbl = hint_lbl
             card.add_btn = add
             self.cards[spec.id] = card
             self.body.addWidget(card)
@@ -480,7 +580,15 @@ class AddPanel(QWidget):
         left = [i.id for i in self.page.cfg.items if not i.listed]
         for step_id, card in self.cards.items():
             card.setVisible(step_id in left)
-        self.intro.setText('加进来的任务排在清单最后，可以再拖动换位置。' if left else '全部任务都已经在清单里了。')
+        self.intro.setText(t('dragon.add.intro_left') if left else t('dragon.add.intro_empty'))
+
+    def retranslate(self):
+        self.banner.set_text(t('dragon.heading.add_task'))
+        for card in self.cards.values():
+            card.name_lbl.setText(_step_name(card.spec))
+            card.hint_lbl.setText(_step_hint(card.spec))
+            card.add_btn.setText(t('common.add'))
+        self.refresh()
 
 
 class DragonPage(QWidget):
@@ -489,15 +597,16 @@ class DragonPage(QWidget):
     changed = Signal()      # 开始、暂停、继续、结束，或者换了设置：单项任务页跟着刷新
 
     MAX_LOG_LINES = 200
-    # (显示文字, close_game, close_on_fail)
-    FINISH = (('留在游戏里', False, False),
-              ('全部成功后退出游戏', True, False),
-              ('做完就退出，失败也退', True, True))
+    # (文案键, close_game, close_on_fail)
+    FINISH = (('dragon.finish.stay', False, False),
+              ('dragon.finish.close_ok', True, False),
+              ('dragon.finish.close_always', True, True))
 
     def __init__(self, panel, controller):
         super().__init__()
         self.panel = panel
         self.controller = controller
+        self.profiles = ProfileManager(paths.CONFIG)
         self.cfg = _normalize_config(store.load_config(paths.CONFIG))
         self.rows: dict[str, TaskRow] = {}
         self.panels: dict[str, TaskPanel] = {}
@@ -517,15 +626,19 @@ class DragonPage(QWidget):
         demo_row = layout(self.demo_banner, True, (14, 7, 14, 7), 10)
         self.demo_icon = Glyph(Icon.INFO, 'gold', 16)
         demo_row.addWidget(self.demo_icon)
-        self.demo_title = label('演示模式，不会操作游戏', 13, True, ink='gold')
+        self.demo_title = label(t('dragon.demo.title'), 13, True, ink='gold')
         demo_row.addWidget(self.demo_title)
-        demo_row.addWidget(caption('设置、进度和日志单独存放在 runtime/demo，不影响真实运行。'), 1)
+        self.demo_desc = caption(t('dragon.demo.desc'))
+        demo_row.addWidget(self.demo_desc, 1)
         self.demo_banner.setVisible(_is_fake_mode())
         root.addWidget(self.demo_banner)
 
-        # 游戏画面上的进度（类似 BetterGI），只在运行中、游戏在最前面时显示
+        # 游戏画面上的进度（类似 BetterGI），只在运行中、游戏在最前面时显示；F12 统一由主窗口 Hotkeys 处理
         from .overlay import Overlay
-        self.overlay = Overlay()
+        try:
+            self.overlay = Overlay(hotkey=False)
+        except TypeError:
+            self.overlay = Overlay()
         getattr(controller, 'on_shutdown', []).append(self.overlay.dispose)
 
         columns = layout(None, True, gap=12)
@@ -545,6 +658,7 @@ class DragonPage(QWidget):
         self.controller.event.connect(self._on_event)
         self.controller.finished.connect(self._on_finished)
 
+        self._refresh_profiles()
         self._load_today_status()
         self._refresh_order_and_locks()
         self.select(next((i.id for i in self.queue()), ''))
@@ -555,11 +669,33 @@ class DragonPage(QWidget):
         box.setMinimumWidth(252)
         root = layout(box, margins=(14, 14, 14, 14), gap=10)
         head = layout(None, True, (6, 0, 0, 0), 6)
-        head.addWidget(skin.Heading('任务编排', 'Itinerary'))
+        self.queue_heading = skin.Heading(t('dragon.heading.queue'), 'Itinerary')
+        head.addWidget(self.queue_heading)
         head.addStretch()
-        self.add_btn = Button('secondary', '添加任务', Icon.ADD, lambda: self.select(''), 30)
+        self.add_btn = Button('secondary', t('dragon.btn.add_task'), Icon.ADD, lambda: self.select(''), 30)
         head.addWidget(self.add_btn)
         root.addLayout(head)
+
+        prof_row = layout(None, True, (2, 0, 0, 0), 6)
+        self.profile_lbl = label(t('dragon.profile.label'), 12, True, ink='dim')
+        prof_row.addWidget(self.profile_lbl, 0, Qt.AlignVCenter)
+        self.profile_box = Choice()
+        self.profile_box.setAccessibleName(t('dragon.profile.accessible'))
+        self.profile_box.currentIndexChanged.connect(self._on_profile_selected)
+        prof_row.addWidget(self.profile_box, 1)
+        root.addLayout(prof_row)
+
+        prof_btns = layout(None, True, (2, 0, 0, 0), 6)
+        self.profile_new_btn = Button('secondary', t('common.new'), None, self._on_profile_new, 26)
+        self.profile_new_btn.setAccessibleName(t('dragon.profile.new_accessible'))
+        self.profile_clone_btn = Button('secondary', t('common.clone'), None, self._on_profile_clone, 26)
+        self.profile_clone_btn.setAccessibleName(t('dragon.profile.clone_accessible'))
+        self.profile_del_btn = Button('secondary', t('common.delete'), None, self._on_profile_delete, 26)
+        self.profile_del_btn.setAccessibleName(t('dragon.profile.delete_accessible'))
+        prof_btns.addWidget(self.profile_new_btn, 1)
+        prof_btns.addWidget(self.profile_clone_btn, 1)
+        prof_btns.addWidget(self.profile_del_btn, 1)
+        root.addLayout(prof_btns)
 
         self.queue_area = scroll()
         root.addWidget(self.queue_area, 1)
@@ -567,27 +703,28 @@ class DragonPage(QWidget):
         self.rows_layout.setAlignment(Qt.AlignTop)
 
         rule(root)
-        root.addWidget(label('做完以后', 13, True))
+        self.finish_lbl = label(t('dragon.finish.label'), 13, True)
+        root.addWidget(self.finish_lbl)
         self.finish_box = Choice()
-        self.finish_box.setAccessibleName('做完以后')
-        for text, *_ in self.FINISH:
-            self.finish_box.addItem(text)
-        self.finish_box.setToolTip('手动停止时不会退出游戏')
+        self.finish_box.setAccessibleName(t('dragon.finish.label'))
+        for key, *_ in self.FINISH:
+            self.finish_box.addItem(t(key))
+        self.finish_box.setToolTip(t('dragon.finish.tip'))
         self.finish_box.setCurrentIndex(self._finish_index())
         self.finish_box.currentIndexChanged.connect(self._on_finish_changed)
         root.addWidget(self.finish_box)
 
         root.addSpacing(2)
         buttons = layout(None, True, gap=8)
-        self.start_btn = Button('go', '开始一条龙', Icon.PLAY_SOLID, self._on_start_clicked, 50)
+        self.start_btn = Button('go', t('dragon.btn.start'), Icon.PLAY_SOLID, self._on_start_clicked, 50)
         self.start_btn.setFont(font(17, True))
-        self.start_btn.setAccessibleName('开始一条龙')
+        self.start_btn.setAccessibleName(t('dragon.btn.start'))
         buttons.addWidget(self.start_btn, 3)
         # 运行中才出现：立即停止（和 F8 一样）。旁边的开始按钮那时变成「暂停 / 继续」
-        self.stop_btn = Button('go', '停止 F8', None, self._on_stop_clicked, 50)
+        self.stop_btn = Button('go', t('dragon.btn.stop_f8'), None, self._on_stop_clicked, 50)
         self.stop_btn.set_tone('red')
         self.stop_btn.setFont(font(15, True, serif=True))
-        self.stop_btn.setAccessibleName('停止一条龙 F8')
+        self.stop_btn.setAccessibleName(t('dragon.btn.stop_f8'))
         self.stop_btn.setVisible(False)
         buttons.addWidget(self.stop_btn, 2)
         root.addLayout(buttons)
@@ -598,20 +735,22 @@ class DragonPage(QWidget):
         box.setMinimumWidth(216)
         root = layout(box, margins=(18, 14, 14, 12), gap=8)
         head = layout(None, True, (2, 0, 4, 0), 8)
-        head.addWidget(skin.Heading('今日进度', 'Today'))
+        self.today_heading = skin.Heading(t('dragon.heading.today'), 'Today')
+        head.addWidget(self.today_heading)
         head.addStretch()
         root.addLayout(head)
         self.tally = skin.Tally()
         root.addWidget(self.tally)
         self.ladder = skin.Ladder()
         root.addWidget(self.ladder)
-        self.last_run_label = label('上次：尚未运行', 13, ink='dim', wrap=True)
+        self.last_run_label = label(t('dragon.last.never'), 13, ink='dim', wrap=True)
         root.addWidget(self.last_run_label)
         rule(root)
-        root.addWidget(skin.Heading('运行记录', 'Journal', 16))
+        self.journal_heading = skin.Heading(t('dragon.heading.journal'), 'Journal', 16)
+        root.addWidget(self.journal_heading)
         self.log_list = QListWidget()
         self.log_list.setObjectName('dragonLog')
-        self.log_list.setAccessibleName('运行记录')
+        self.log_list.setAccessibleName(t('dragon.heading.journal'))
         self.log_list.setFont(font(12))
         self.log_list.setWordWrap(True)
         self.log_list.setSelectionMode(QListWidget.NoSelection)
@@ -620,9 +759,9 @@ class DragonPage(QWidget):
         self.log_list.setResizeMode(QListWidget.Adjust)
         root.addWidget(self.log_list, 1)
         foot = layout(None, True, gap=8)
-        self.open_logs_btn = Button('secondary', '日志文件夹', None, self.open_log_folder, 30)
-        self.reset_today_btn = Button('secondary', '今天重做', None, self.reset_today, 30)
-        self.reset_today_btn.setToolTip('清空今天的完成记录，再次开始时会重新做已勾选的任务')
+        self.open_logs_btn = Button('secondary', t('dragon.btn.log_folder'), None, self.open_log_folder, 30)
+        self.reset_today_btn = Button('secondary', t('dragon.btn.reset_today'), None, self.reset_today, 30)
+        self.reset_today_btn.setToolTip(t('dragon.btn.reset_today_tip'))
         foot.addWidget(self.open_logs_btn, 1)
         foot.addWidget(self.reset_today_btn, 1)
         root.addLayout(foot)
@@ -727,7 +866,7 @@ class DragonPage(QWidget):
         self.cfg.items = fresh
         if self.controller.active and self.controller.cfg is not None and self.controller.cfg is not self.cfg:
             self.controller.cfg.items = fresh
-        store.save_config(paths.CONFIG, self.cfg)
+        self.profiles.save_active(self.cfg)
 
     def _is_row_locked(self, step_id: str) -> bool:
         if catalog.BY_ID[step_id].locked:
@@ -752,8 +891,133 @@ class DragonPage(QWidget):
         for step_id, panel in self.mirrors.items():
             panel.set_edit_state(locked=self._is_row_locked(step_id), can_up=False, can_down=False,
                                  params=self._item(step_id).params, busy=busy)
+        self.profile_box.setEnabled(not busy)
+        self.profile_new_btn.setEnabled(not busy)
+        self.profile_clone_btn.setEnabled(not busy)
+        self.profile_del_btn.setEnabled((not busy) and self.profile_box.count() > 1)
         self._refresh_progress()
         self.changed.emit()
+
+    # 配置方案管理 -----------------------------------------------------------
+    def _refresh_profiles(self):
+        names = self.profiles.list_profiles()
+        active = self.profiles.active_name()
+        with QSignalBlocker(self.profile_box):
+            self.profile_box.clear()
+            for name in names:
+                self.profile_box.addItem(name, userData=name)
+            idx = names.index(active) if active in names else 0
+            self.profile_box.setCurrentIndex(idx)
+        self.profile_del_btn.setEnabled((not self.controller.active) and len(names) > 1)
+
+    def _apply_profile_config(self, cfg: QueueConfig):
+        self.cfg = _normalize_config(cfg)
+        for step_id, row in self.rows.items():
+            item = self._item(step_id)
+            with QSignalBlocker(row.check):
+                row.check.setChecked(bool(item.enabled))
+            self._show_params(step_id)
+            self._set_waiting(item)
+        with QSignalBlocker(self.finish_box):
+            self.finish_box.setCurrentIndex(self._finish_index())
+        self._reorder_widgets()
+        self._load_today_status()
+        self._refresh_order_and_locks()
+        listed = [i.id for i in self.queue()]
+        if self.selected and self.selected not in listed:
+            self.select(listed[0] if listed else '')
+        elif not self.selected:
+            self.adder.refresh()
+
+    def switch_profile(self, name: str) -> bool:
+        if self.controller.active or not name:
+            return False
+        try:
+            cfg = self.profiles.switch_profile(name)
+        except (KeyError, ValueError) as exc:
+            self.append_log(f'切换配置方案失败 · {exc}')
+            self._refresh_profiles()
+            return False
+        self._apply_profile_config(cfg)
+        self._refresh_profiles()
+        if hasattr(self.panel, 'set_pref'):
+            self.panel.set_pref('active_profile', name)
+        self.append_log(f'已切换到配置方案：{name}')
+        return True
+
+    def _on_profile_selected(self, _index: int):
+        name = self.profile_box.currentData()
+        if name and name != self.profiles.active_name():
+            self.switch_profile(name)
+
+    def _on_profile_new(self):
+        if self.controller.active:
+            return
+        name, ok = QInputDialog.getText(self.panel, t('dragon.profile.new_title'), t('dragon.profile.new_prompt'))
+        if not ok or not name.strip():
+            return
+        try:
+            cfg = self.profiles.create_profile(name, switch_to=True)
+        except ValueError as exc:
+            QMessageBox.warning(self.panel, t('dragon.profile.new_err_title'), str(exc))
+            return
+        active = self.profiles.active_name()
+        self._apply_profile_config(cfg)
+        self._refresh_profiles()
+        if hasattr(self.panel, 'set_pref'):
+            self.panel.set_pref('active_profile', active)
+        self.append_log(t('dragon.profile.created', name=active))
+
+    def _on_profile_clone(self):
+        if self.controller.active:
+            return
+        current = self.profiles.active_name()
+        name, ok = QInputDialog.getText(
+            self.panel,
+            t('dragon.profile.clone_title'),
+            t('dragon.profile.clone_prompt', name=current),
+            text=t('dragon.profile.clone_suffix', name=current),
+        )
+        if not ok or not name.strip():
+            return
+        try:
+            cfg = self.profiles.clone_profile(current, name, switch_to=True)
+        except (KeyError, ValueError) as exc:
+            QMessageBox.warning(self.panel, t('dragon.profile.clone_err_title'), str(exc))
+            return
+        active = self.profiles.active_name()
+        self._apply_profile_config(cfg)
+        self._refresh_profiles()
+        if hasattr(self.panel, 'set_pref'):
+            self.panel.set_pref('active_profile', active)
+        self.append_log(t('dragon.profile.cloned', name=active))
+
+    def _on_profile_delete(self):
+        if self.controller.active:
+            return
+        names = self.profiles.list_profiles()
+        current = self.profiles.active_name()
+        if len(names) <= 1:
+            QMessageBox.information(self.panel, t('dragon.profile.delete_err_title'), t('dragon.profile.delete_min_msg'))
+            return
+        fallback = next(n for n in names if n != current)
+        reply = QMessageBox.question(
+            self.panel,
+            t('dragon.profile.delete_title'),
+            t('dragon.profile.delete_confirm', current=current, fallback=fallback),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        if self.switch_profile(fallback):
+            try:
+                self.profiles.delete_profile(current)
+            except (KeyError, ValueError) as exc:
+                QMessageBox.warning(self.panel, t('dragon.profile.delete_err_title'), str(exc))
+                return
+            self._refresh_profiles()
+            self.append_log(t('dragon.profile.deleted', name=current))
 
     def _load_today_status(self):
         try:
@@ -838,7 +1102,7 @@ class DragonPage(QWidget):
         running = self.controller.cfg if self.controller.active and not self.one else None
         if running is not None:
             running.close_game, running.close_on_fail = self.cfg.close_game, self.cfg.close_on_fail
-        store.save_config(paths.CONFIG, self.cfg)
+        self.profiles.save_active(self.cfg)
 
     # 启停 -----------------------------------------------------------------
     def _on_start_clicked(self):
@@ -851,26 +1115,25 @@ class DragonPage(QWidget):
 
     def _toggle_pause(self):
         """运行中开始按钮是「暂停 / 继续」，按 F10 也走这里：停在原处，继续时接着做。"""
-        if not self.controller.active or self.start_btn.text() == '正在停止…':
+        if not self.controller.active or self.start_btn.text() == t('common.stopping'):
             return
         if self.controller.paused:
             self.controller.resume()
             self._set_start_button_running(True)
             self.overlay.set_paused(False)
-            self.append_log('继续运行 · 已把游戏切回最前面')
+            self.append_log(t('dragon.log.resumed'))
         elif self.controller.pause():
             self._set_start_button_paused()
             self.overlay.set_paused(True)
-            self.append_log('已暂停 · 脚本停在原处并松开按键，点「继续」或按 F10 接着做；要彻底停止点「停止」或按 F8。'
-                            '（只暂停脚本，战斗中请手动按 Esc 暂停游戏）')
+            self.append_log(t('dragon.log.paused'))
 
     def _on_stop_clicked(self):
         if not self.controller.active:
             return
         self.controller.stop()
         self.stop_btn.setEnabled(False)
-        self.start_btn.setText('正在停止…')
-        self.append_log('已请求停止，等待当前步骤安全退出…')
+        self.start_btn.setText(t('common.stopping'))
+        self.append_log(t('dragon.log.stop_requested'))
 
     def run_one(self, step_id: str) -> str:
         """单独做一项，今天做过也再做一次。游戏没开会先启动，已经开着就直接接手。返回没能开始的原因。"""
@@ -905,6 +1168,8 @@ class DragonPage(QWidget):
         self._saw_queue_end = False
 
         self._set_start_button_running(True)
+        if hasattr(self.panel, 'apply_debug_overlay'):
+            self.panel.apply_debug_overlay(bool(self.panel.prefs.debug_overlay))
         self.overlay.begin('单项任务' if self.one else '一条龙')
         self.reset_today_btn.setEnabled(False)
 
@@ -1024,15 +1289,15 @@ class DragonPage(QWidget):
 
     def _set_start_button_running(self, running: bool):
         if running:
-            self._start_button('暂停', Icon.PAUSE_BOLD, 'dark')
+            self._start_button(t('common.pause'), Icon.PAUSE_BOLD, 'dark')
             self.stop_btn.setEnabled(True)
         else:
-            self._start_button('开始一条龙', Icon.PLAY_SOLID, 'main')
+            self._start_button(t('dragon.btn.start'), Icon.PLAY_SOLID, 'main')
         self.stop_btn.setVisible(running)
         self.changed.emit()
 
     def _set_start_button_paused(self):
-        self._start_button('继续', Icon.PLAY_SOLID, 'green')
+        self._start_button(t('common.resume'), Icon.PLAY_SOLID, 'green')
         self.changed.emit()
 
     def append_log(self, text: str):
@@ -1053,8 +1318,8 @@ class DragonPage(QWidget):
             return
         reply = QMessageBox.question(
             self.panel,
-            '今天重新做一遍',
-            '清空今天的完成记录后，再次开始会重新执行所有已勾选步骤，可能会再次消耗体力和空闲行程。\n\n确定要清空今日记录吗？',
+            t('dragon.reset.title'),
+            t('dragon.reset.confirm'),
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
@@ -1065,8 +1330,49 @@ class DragonPage(QWidget):
             self.panels[step_id].clear_failure()
             self._set_waiting(self._item(step_id))
         self.changed.emit()
-        self.last_run_label.setText('已清空今日完成记录，点「开始一条龙」可重新运行')
-        self.append_log('已清空今日完成记录')
+        self.last_run_label.setText(t('dragon.last.reset_done'))
+        self.append_log(t('dragon.log.reset_done'))
+
+    def retranslate(self):
+        self.demo_title.setText(t('dragon.demo.title'))
+        self.demo_desc.setText(t('dragon.demo.desc'))
+        self.queue_heading.set_text(t('dragon.heading.queue'))
+        self.add_btn.setText(t('dragon.btn.add_task'))
+        self.profile_lbl.setText(t('dragon.profile.label'))
+        self.profile_box.setAccessibleName(t('dragon.profile.accessible'))
+        self.profile_new_btn.setText(t('common.new'))
+        self.profile_clone_btn.setText(t('common.clone'))
+        self.profile_del_btn.setText(t('common.delete'))
+        self.finish_lbl.setText(t('dragon.finish.label'))
+        self.finish_box.setAccessibleName(t('dragon.finish.label'))
+        self.finish_box.setToolTip(t('dragon.finish.tip'))
+        idx = self._finish_index()
+        with QSignalBlocker(self.finish_box):
+            self.finish_box.clear()
+            for key, *_ in self.FINISH:
+                self.finish_box.addItem(t(key))
+            self.finish_box.setCurrentIndex(idx)
+        self.stop_btn.setText(t('dragon.btn.stop_f8'))
+        if self.controller.active:
+            if self.controller.paused:
+                self._set_start_button_paused()
+            else:
+                self._set_start_button_running(True)
+        else:
+            self._set_start_button_running(False)
+        self.today_heading.set_text(t('dragon.heading.today'))
+        self.journal_heading.set_text(t('dragon.heading.journal'))
+        self.open_logs_btn.setText(t('dragon.btn.log_folder'))
+        self.reset_today_btn.setText(t('dragon.btn.reset_today'))
+        self.reset_today_btn.setToolTip(t('dragon.btn.reset_today_tip'))
+        self.last_run_label.setText(tr_text(self.last_run_label.text()))
+        self.adder.retranslate()
+        for row in self.rows.values():
+            row.retranslate()
+        for panel in (*self.panels.values(), *self.mirrors.values()):
+            panel.retranslate()
+        self.overlay.retranslate()
+        self.changed.emit()
 
     def apply_theme(self):
         c = colors()

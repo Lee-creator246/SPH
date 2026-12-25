@@ -15,9 +15,39 @@ class Status(str, Enum):
     PENDING = 'pending'    # 还没轮到
     RUNNING = 'running'    # 正在做
     OK = 'ok'              # 做完了
+    PARTIAL = 'partial'    # 做了一部分（如活跃度 < 100、协助进行中），本周期还可再跑
+    RETRY = 'retry'        # 中断或可安全重试，本周期还可再跑
     SKIPPED = 'skipped'    # 不用做：今天做过、体力不足一份、没有可领的
     FAILED = 'failed'      # 没做成
     STOPPED = 'stopped'    # 用户按了 F8 或点了停止
+
+
+class RecordStatus(str, Enum):
+    """state/progress.json 细粒度步骤状态。"""
+    WAIT = 'wait'          # 本周期还没跑
+    RUNNING = 'running'    # 正在跑（崩溃后重载为 retry）
+    DONE = 'done'          # 已完成，本周期不再跑
+    PARTIAL = 'partial'    # 部分完成，本周期可继续跑
+    RETRY = 'retry'        # 待重试（上次中断或复核降级），本周期可继续跑
+    FAIL = 'fail'          # 失败（含未确认消耗）
+
+
+def normalize_record_status(raw: str | RecordStatus | None, *, uncertain: bool = False) -> RecordStatus:
+    """兼容旧版 progress.json 状态值（ok / failed / pending 等）并规范化为 RecordStatus。"""
+    if isinstance(raw, RecordStatus):
+        return raw
+    val = str(raw or '').strip().lower()
+    if val in ('done', 'ok', 'success'):
+        return RecordStatus.DONE
+    if val == 'running':
+        return RecordStatus.RUNNING
+    if val == 'partial':
+        return RecordStatus.PARTIAL
+    if val == 'retry':
+        return RecordStatus.RETRY
+    if val in ('fail', 'failed') or uncertain:
+        return RecordStatus.FAIL
+    return RecordStatus.WAIT
 
 
 @dataclass(frozen=True)
@@ -39,6 +69,9 @@ class RunContext:
         self.today: dict[str, Mapping[str, Any]] = {}   # 今天已完成步骤的 data
         self.partial: dict[str, dict[str, Any]] = {}    # 今天没做完的步骤，已经做掉、花掉的部分
         self.keep_partial: Callable[[str, dict[str, Any]], None] = lambda step_id, data: None   # 存到硬盘
+        self.observations: dict[str, dict[str, Any]] = {}          # 供跑完复核（reward_check）读取的观测数据
+        self.partial_marks: dict[str, tuple[str, dict[str, Any]]] = {}  # 步骤运行中标记的未满/进行中状态
+        self.stuck: Any = None                                     # 当前步骤绑定的 StuckDetector（可选）
 
     def save(self, step_id: str, data: dict[str, Any]) -> None:
         """记下这一步已经做掉的部分。中途停下、关机、再次开始时从剩下的接着做。"""
@@ -47,6 +80,25 @@ class RunContext:
             self.keep_partial(step_id, dict(data))
         except Exception:
             pass                        # 存不成不影响正在做的事
+
+    def observe(self, step_id: str, **fields: Any) -> None:
+        """记录步骤观测值，供整条跑完后的 reward_check 复核。"""
+        self.observations.setdefault(step_id, {}).update(fields)
+
+    def mark_partial(self, step_id: str, reason: str = '', data: Mapping[str, Any] | None = None) -> None:
+        """标记该步骤本次仅部分完成（如活跃 < 100 或协助进行中），后续运行可补做。"""
+        self.partial_marks[step_id] = (str(reason), dict(data or {}))
+
+    def check_frame(self, frame: Any) -> float:
+        """喂给当前步骤的 StuckDetector（若已绑定）。"""
+        if self.stuck is not None:
+            return self.stuck.feed_frame(frame)
+        return 0.0
+
+    def record_click(self, target: Any) -> None:
+        """向当前步骤的 StuckDetector 记录一次点击（若已绑定）。"""
+        if self.stuck is not None:
+            self.stuck.record_click(target)
 
     def wait(self, seconds: float) -> bool:
         """返回 True 表示被要求停止。"""
@@ -86,6 +138,7 @@ class QueueItem:
     enabled: bool = True
     params: dict[str, Any] = field(default_factory=dict)
     listed: bool = True         # 在不在一条龙的清单里。移出清单后不会做，但设置还留着，加回来接着用
+    on_fail: str = ''           # '' 沿用步骤默认，或 'stop' / 'skip' / 'continue'
 
 
 @dataclass

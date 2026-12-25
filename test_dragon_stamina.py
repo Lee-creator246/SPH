@@ -161,6 +161,32 @@ class ActivityPlanTest(unittest.TestCase):
         lines, _ = stamina.plan_today(90, 34, 3, 6, items, self.act())
         self.assertFalse(any(x.startswith('活跃') for x in lines))
 
+    def test_claimed_full_activity_skips_rewards_and_claimed_hotel_skips_hotel(self):
+        import os
+        from unittest import mock
+
+        claimed = Found(score=120, roam_claimed=True)
+        items = [*self.items(), ('hotel', True, {})]
+        lines, skip = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
+        self.assertIn('rewards', skip)
+        self.assertIn('100', skip['rewards'])
+        self.assertIn('hotel', skip)
+        self.assertIn('3000/3000', skip['hotel'])
+        self.assertTrue(any('跳过「领取日常奖励」' in x for x in lines))
+        self.assertTrue(any('本周跳过' in x for x in lines))
+
+        # 活跃 >= 100 但 5 档还没全领完时不跳过
+        unclaimed = Found(score=120, roam_claimed=False)
+        _, skip2 = stamina.plan_today(120, 40, 3, 6, items, unclaimed, hotel_done=False)
+        self.assertNotIn('rewards', skip2)
+        self.assertNotIn('hotel', skip2)
+
+        # SPH_HOTEL_ANYWAY=1 时不跳过旅馆
+        with mock.patch.dict(os.environ, {'SPH_HOTEL_ANYWAY': '1'}):
+            _, skip3 = stamina.plan_today(120, 40, 3, 6, items, claimed, hotel_done=True)
+            self.assertNotIn('hotel', skip3)
+            self.assertIn('rewards', skip3)
+
 
 if __name__ == '__main__':
     unittest.main()

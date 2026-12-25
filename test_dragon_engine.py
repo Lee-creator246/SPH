@@ -9,11 +9,13 @@ import unittest
 
 from dragon import cli
 from dragon.catalog import STEPS, defaults
-from dragon.contracts import Event, QueueConfig, QueueItem, Status, StepResult
+from dragon.contracts import Event, QueueConfig, QueueItem, RecordStatus, Status, StepResult
 from dragon.engine import Engine
 from dragon.fake import FakeRunner, FakeToolbox, FakeWorld
+from dragon.reward_check import RewardObservation
 from dragon.runlog import RunLog
 from dragon.store import Progress
+from dragon.watchdog import StepPolicy, StuckDetector
 
 BJ = timezone(timedelta(hours=8))
 
@@ -555,6 +557,129 @@ class EngineProgressAndR13Test(unittest.TestCase):
         code = 'import sys, dragon.engine; assert not any(k.startswith("PySide6") for k in sys.modules)'
         subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', code],
                        cwd=Path(__file__).parent, check=True)
+
+
+class EngineWatchdogAndPolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.clock = [datetime(2026, 12, 25, 10, 0, tzinfo=BJ)]
+        self.prog = Progress(self.root / 'state', reset_hour=5, now=lambda: self.clock[0])
+
+    def test_start_from_skips_prior_steps_but_keeps_launch(self):
+        trace = []
+        box = RecordingToolbox(trace)
+        cfg = make_cfg(('launch', 'training', 'estate', 'rewards'))
+        out = Engine(box, self.prog, lambda e: None).run(cfg, start_from='estate')
+        self.assertEqual(out.status, Status.OK)
+        self.assertEqual(box.runners['launch'].calls, 1)
+        self.assertEqual(box.runners['training'].calls, 0)
+        self.assertEqual(out.results['training'].status, Status.SKIPPED)
+        self.assertEqual(box.runners['estate'].calls, 1)
+        self.assertEqual(box.runners['rewards'].calls, 1)
+
+        bad = Engine(RecordingToolbox([]), self.prog, lambda e: None).run(cfg, start_from='no_such_step')
+        self.assertEqual(bad.status, Status.FAILED)
+        self.assertIn('no_such_step', bad.message)
+
+    def test_step_policy_on_fail_stop_and_skip_and_retries(self):
+        # 1) on_fail='stop' 停止整条队列
+        cfg = make_cfg(('launch', 'training', 'estate', 'rewards'))
+        for item in cfg.items:
+            if item.id == 'training':
+                item.on_fail = 'stop'
+        box = RecordingToolbox([], training=StepResult(Status.FAILED, '清体力失败'))
+        out = Engine(box, self.prog, lambda e: None).run(cfg)
+        self.assertEqual(out.status, Status.FAILED)
+        self.assertEqual(box.runners['estate'].calls, 0)
+        self.assertEqual(box.runners['rewards'].calls, 0)
+
+        # 2) on_fail='skip' 跳过依赖它的步骤，独立步骤继续
+        policies = {
+            'training': StepPolicy(on_fail='skip', max_retries=0, spends_resource=True),
+            'estate': StepPolicy(on_fail='continue', max_retries=0, depends_on=('training',)),
+            'rewards': StepPolicy(on_fail='continue', max_retries=0, depends_on=()),
+        }
+        box2 = RecordingToolbox([], training=StepResult(Status.FAILED, '清体力失败'))
+        out2 = Engine(box2, self.prog, lambda e: None, policies=policies).run(
+            make_cfg(('launch', 'training', 'estate', 'rewards'))
+        )
+        self.assertEqual(out2.status, Status.FAILED)
+        self.assertEqual(out2.results['estate'].status, Status.SKIPPED)
+        self.assertEqual(box2.runners['estate'].calls, 0)
+        self.assertEqual(box2.runners['rewards'].calls, 1)
+        self.assertEqual(out2.results['rewards'].status, Status.OK)
+
+        # 3) max_retries：不花资源的步骤重试成功；花资源的步骤强制 0 次重试
+        calls = {'estate': 0, 'training': 0}
+
+        def flaky_estate(ctx, params):
+            calls['estate'] += 1
+            return StepResult(Status.FAILED, '偶发失败') if calls['estate'] == 1 else StepResult(Status.OK, '重试成功')
+
+        def fail_training(ctx, params):
+            calls['training'] += 1
+            return StepResult(Status.FAILED, '体力失败')
+
+        policies3 = {
+            'estate': StepPolicy(on_fail='continue', max_retries=1, spends_resource=False),
+            'training': StepPolicy(on_fail='continue', max_retries=3, spends_resource=True),
+        }
+        box3 = RecordingToolbox([], estate=flaky_estate, training=fail_training)
+        out3 = Engine(box3, self.prog, lambda e: None, policies=policies3).run(
+            make_cfg(('launch', 'training', 'estate')), force=True
+        )
+        self.assertEqual(calls['estate'], 2)
+        self.assertEqual(out3.results['estate'].status, Status.OK)
+        self.assertEqual(calls['training'], 1)
+        self.assertEqual(out3.results['training'].status, Status.FAILED)
+
+    def test_stuck_detector_hook_turns_stuck_error_into_failed(self):
+        def click_loop(ctx, params):
+            for _ in range(12):
+                ctx.record_click('确定')
+            return StepResult(Status.OK, '不应到达')
+
+        box = RecordingToolbox([], estate=click_loop)
+        out = Engine(
+            box,
+            self.prog,
+            lambda e: None,
+            stuck_detector_factory=lambda spec, pol: StuckDetector(same_click_limit=12),
+        ).run(make_cfg(('launch', 'estate', 'rewards')))
+        self.assertEqual(out.status, Status.FAILED)
+        self.assertEqual(out.results['estate'].status, Status.FAILED)
+        self.assertIn('检测到卡住', out.results['estate'].message)
+        self.assertTrue(out.results['estate'].data.get('stuck'))
+        self.assertEqual(out.results['rewards'].status, Status.OK)
+
+    def test_partial_step_and_end_of_run_reward_check_downgrade_allow_rerun(self):
+        def partial_rewards(ctx, params):
+            ctx.mark_partial('rewards', '活跃度 80/100', {'activity': 80})
+            return StepResult(Status.OK, '领了 2 次奖励')
+
+        events = []
+        box1 = RecordingToolbox([], rewards=partial_rewards)
+        out1 = Engine(
+            box1,
+            self.prog,
+            events.append,
+            reward_checker=lambda ctx, res: RewardObservation(estate_in_progress=True),
+        ).run(make_cfg(('launch', 'estate', 'rewards')))
+        self.assertEqual(out1.status, Status.OK)
+        self.assertEqual(out1.results['rewards'].status, Status.PARTIAL)
+        self.assertEqual(out1.results['estate'].status, Status.PARTIAL)
+        self.assertEqual(self.prog.status('rewards'), RecordStatus.PARTIAL)
+        self.assertEqual(self.prog.status('estate'), RecordStatus.PARTIAL)
+        self.assertTrue(any('奖励复核' in e.text for e in events))
+
+        # 同一天再次运行：两个 partial 步骤都会重新跑，而不是被跳过
+        box2 = RecordingToolbox([])
+        out2 = Engine(box2, self.prog, lambda e: None).run(make_cfg(('launch', 'estate', 'rewards')))
+        self.assertEqual(out2.status, Status.OK)
+        self.assertEqual(box2.runners['estate'].calls, 1)
+        self.assertEqual(box2.runners['rewards'].calls, 1)
+        self.assertEqual(self.prog.status('estate'), RecordStatus.DONE)
+        self.assertEqual(self.prog.status('rewards'), RecordStatus.DONE)
 
 
 if __name__ == '__main__':

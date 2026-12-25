@@ -2398,6 +2398,149 @@ class EstateTests(unittest.TestCase):
         self.assertNotIn('召回', [t[1] for t in world.trace])
 
 
+class TrialsAndSurveyFixTests(unittest.TestCase):
+    def test_card_button_matches_exact_name_among_similar_technique_dungeons(self):
+        p = page(
+            word('英雄的道路', 450, 260), word('前往', 1100, 260),
+            word('护卫的刚韧', 450, 340), word('前往', 1100, 340),
+            word('凶手的执意', 450, 420), word('前往', 1100, 420),
+            word('亡者的谕示', 450, 500), word('前往', 1100, 500),
+            word('救星的援手', 450, 580), word('前往', 1100, 580),
+        )
+        for name, want_y in (('英雄的道路', 260), ('护卫的刚韧', 340), ('凶手的执意', 420), ('救星的援手', 580)):
+            btn = trials.card_button(p, name)
+            self.assertIsNotNone(btn, name)
+            self.assertEqual(btn.y, want_y)
+
+    def test_open_card_retries_tab_switch_and_scrolls_back_up(self):
+        class TrialsWorld(Fake):
+            def __init__(self):
+                self.tab = '日常筹备'
+                self.tab_clicks = 0
+                self.offset = 3  # 初始列表滚在下面，顶部的「英雄的道路」被藏起来
+                super().__init__('trials', {
+                    'trials': self._trials_words,
+                    'trial': [word('挑战', 1000, 620), word('英雄的道路', 200, 80)],
+                }, {})
+
+            def _trials_words(self, _w):
+                base = [
+                    word('待办事项', 96, 31), word('历练', 90, 52),
+                    word('日常筹备', 240, 260), word('手法积累', 240, 420),
+                ]
+                if self.tab == '日常筹备':
+                    return base + [word('资金筹集', 480, 260), word('前往', 1100, 260)]
+                if self.offset == 0:
+                    return base + [word('英雄的道路', 480, 260), word('前往', 1100, 260)]
+                return base + [word('证人的裁决', 480, 260), word('前往', 1100, 260)]
+
+            def click(self, x, y):
+                hit = next((w.text for w in self.words() if w.box[0] <= x <= w.box[2] and w.box[1] <= y <= w.box[3]), (x, y))
+                if hit == '手法积累':
+                    self.tab_clicks += 1
+                    if self.tab_clicks >= 2:  # 第一次点没切过去，第二次才切过去
+                        self.tab = '手法积累'
+                elif hit == '前往' and self.tab == '手法积累' and self.offset == 0:
+                    self.now = 'trial'
+
+        world = TrialsWorld()
+        game = play(world)
+        orig_scroll = game.scroll
+        def fake_scroll(spot, notches):
+            if notches > 0:
+                world.offset = 0
+            orig_scroll(spot, notches)
+        game.scroll = fake_scroll
+
+        trials.open_card(game, '手法积累', '英雄的道路')
+        self.assertEqual(world.now, 'trial')
+        self.assertGreaterEqual(world.tab_clicks, 2)
+
+    def test_survey_look_roam_detects_all_five_marks_claimed(self):
+        img = np.full((720, 1280, 3), 60, np.uint8)
+        for y in rewards.MARKS.values():
+            img[y - 13:y + 13, 204:236][rewards.TICK > 90] = 230
+
+        class RoamClaimedWorld(Fake):
+            def __init__(self):
+                super().__init__('roam', {
+                    'roam': [word('待办事项', 96, 31), word('城中漫游', 104, 52), word('120', 250, 543)],
+                }, {})
+
+        world = RoamClaimedWorld()
+        game = play(world)
+        game.camera.shoot = lambda hwnd, newer_than=0., timeout=1.: (img.copy(), time.monotonic())
+        found = survey.Found()
+        survey.look_roam(game, found)
+        self.assertEqual(found.score, 120)
+        self.assertTrue(found.roam_claimed)
+
+    def test_training_travel_reteleports_once_when_first_walk_misses(self):
+        class ReteleportWorld(Fake):
+            def __init__(self):
+                self.teleports = 0
+                super().__init__('world', {
+                    'world': WORLD,
+                    'roam': [word('待办事项', 96, 31), word('城中漫游', 104, 52), word('历练', 420, 159)],
+                    'trials': [word('待办事项', 96, 31), word('历练', 90, 52),
+                               word('手法积累', 240, 420), word('英雄的道路', 480, 260), word('前往', 1100, 260)],
+                    'map': [word('快速移动', 1000, 650)],
+                    'trial': [word('英雄的道路', 200, 40), word('进入历练', 1100, 660), word('消耗30', 1100, 615)],
+                }, {
+                    ('world', 'f2'): 'roam',
+                    ('roam', '历练'): 'trials',
+                    ('trials', '前往'): 'map',
+                    ('map', '快速移动'): self._tp,
+                    ('world', 'f'): 'trial',
+                })
+
+            def _tp(self, w):
+                self.teleports += 1
+                w.now = 'world'
+
+        world = ReteleportWorld()
+        ctx = RunContext()
+        game = play(world, ctx)
+        job = training.Training(game, training.Plan('手法积累', '英雄的道路'))
+        walk_calls = []
+
+        def fake_walk(g, finder, arrived, steps=60, search=True):
+            walk_calls.append((steps, search))
+            return '' if len(walk_calls) == 1 else 'open'
+
+        with unittest.mock.patch.object(training, 'walk_to', side_effect=fake_walk):
+            got = job.travel()
+
+        self.assertEqual(got, 'trial')
+        self.assertEqual(world.teleports, 2)
+        self.assertEqual(walk_calls, [(20, False), (20, False)])
+        self.assertTrue(any('重新传送一次' in n for n in ctx.notes))
+
+    def test_reach_reward_reteleports_directly_for_non_weekly_when_prompt_absent(self):
+        class RewardTeleportWorld(Fake):
+            def __init__(self):
+                super().__init__('world', {
+                    'world': WORLD,
+                    'claim_energy': [word('可消耗精力领取', 640, 250), word('放弃奖励', 500, 500)],
+                }, {('world', 'f'): 'claim_energy'})
+
+        world = RewardTeleportWorld()
+        ctx = RunContext()
+        game = play(world, ctx)
+        job = training.Training(game, training.Plan('手法积累', '英雄的道路'))
+        travel_calls = []
+        walk_calls = []
+
+        with unittest.mock.patch.object(job, 'travel', side_effect=lambda: (travel_calls.append(1), 'claim')[1]), \
+                unittest.mock.patch.object(training, 'walk_to', side_effect=lambda *a, **kw: (walk_calls.append(1), '')[1]):
+            job.reach_reward()
+
+        self.assertEqual(len(travel_calls), 1)
+        self.assertEqual(walk_calls, [])
+        self.assertEqual(world.now, 'claim_energy')
+        self.assertTrue(any('重新传送到副本入口定位领奖' in n for n in ctx.notes))
+
+
 class StepTests(unittest.TestCase):
     def run_step(self, work):
         world = Fake('world', {'world': WORLD}, {})

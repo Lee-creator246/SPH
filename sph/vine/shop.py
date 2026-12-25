@@ -17,9 +17,9 @@ from itertools import permutations
 from pathlib import Path
 
 from .play import Round, high_first, proposals
-from .score import BASE, DECK, LAGERS, SUIT_CARDS, Knower, evaluate
+from .score import BASE, DECK, DECK_PROFILES, FLUSHES, LAGERS, PAIRS, RUNS, SUIT_CARDS, Knower, evaluate
 
-# 会买的知情者：计分方式都写在 score.py 里。会改手牌张数或出牌次数、有随机效果的一律不买，
+# 会买的知情者：计分方式都写在 score.py 里。会改手牌张数或出牌次数、有随机效果、火漆印章一律不买，
 # 例如守财奴、特权、幸运之冠、偏爱之冠、强盗、投机者。
 KNOWN = frozenset(SUIT_CARDS) | {
     '三位之冠', '承继之冠', '血亲之冠', '节俭', '偶数至上', '同谋', '储君之冠', '安可', '公信之冠', '穷途之冠', '镜中之冠',
@@ -29,9 +29,25 @@ KNOWN = frozenset(SUIT_CARDS) | {
 
 LAGER_FLOOR = .015   # 拉格至少让平均得分提高 1.5% 才买
 CARD_FLOOR = .10     # 知情者占一个位置，至少提高 10% 才买
-ROLL_FROM = 23       # 线索不少于这么多才换货，换完还够下一回合的利息
+ROLL_FROM = 23       # 未知空位时，线索不少于这么多才换货，换完还够下一回合的利息
+REROLL_COST = 4      # 桌边服务刷新固定花费 4 条线索
 ROLLS = 3            # 每次桌边服务最多换几批
 MAX_PRICE = 18
+LOW_CLUE_LIMIT = 22  # 线索少于 22 时跳过低概率/偏贵升级
+LOW_PROB_HANDS = frozenset(('四家族', '族中秘闻', '散证'))
+# 各牌型在正常牌局中的基础出现频率（供 hand_freq * rel_gain / price 打分）
+HAND_FREQ = {
+    '成对': 0.34, '双发': 0.22, '三方': 0.14, '同族': 0.12, '连环': 0.08,
+    '三二互证': 0.05, '散证': 0.025, '四家族': 0.015, '族中秘闻': 0.01,
+}
+_PAIR_KNOWERS = frozenset(('双子之冠', '双射之冠', '孪生之冠', '默契之冠', '镜中之冠', '三位之冠', '众者之冠', '二进之冠'))
+_FLUSH_KNOWERS = frozenset(('同乐之冠', '血亲之冠', '亲与爱', '同盟', *SUIT_CARDS))
+_RUN_KNOWERS = frozenset(('流淌之冠', '承继之冠', '节律之冠', '顺与从', '跳跃'))
+_UNIVERSAL_KNOWERS = frozenset((
+    '储君之冠', '偶合之冠', '奇巧之冠', '奇数至上', '偶数至上', '首秀', '上流阶层', '加冕', '安可',
+    '穷途之冠', '节俭', '同谋', '公信之冠', '高等教育', '最后一战', '苦修',
+    '弃子之冠', '孤行之冠', '稳定结构', '互斥集', '饱和集', '辐射',
+))
 # 越打越强的卡：剩下每回合平均还会攒多少（传闻、可信度、倍数），只按一半的回合算
 GROWTH = {'双射之冠': (0, 9.6, 0), '饱和集': (0, 2, 0), '节律之冠': (4.5, 0, 0), '孤行之冠': (0, 6, 0),
           '稳定结构': (0, 2, 0), '苦修': (0, 0, .15)}
@@ -52,11 +68,12 @@ def edition(desc):
     return chips, mult, times
 
 
-@lru_cache(maxsize=1)
-def sample_hands():
-    """固定的 40 手牌，每手 10 张（比手牌多两张，近似弃牌换来的选择）。"""
-    rng = random.Random(20261217)
-    return tuple(tuple(rng.sample(DECK, 10)) for _ in range(40))
+@lru_cache(maxsize=8)
+def sample_hands(deck_key: str = 'standard'):
+    """固定的 40 手牌，每手 10 张（按对手专属牌堆抽样，比手牌多两张近似弃牌换来的选择）。"""
+    deck = DECK_PROFILES.get(deck_key, DECK_PROFILES['standard']).deck
+    rng = random.Random(f'20261217/{deck_key}')
+    return tuple(tuple(rng.sample(deck, min(10, len(deck)))) for _ in range(40))
 
 
 def strength(table, left=0):
@@ -70,11 +87,72 @@ def strength(table, left=0):
         n = max(0, left) / 2
         knowers.append(replace(k, chips=k.chips + a * n, mult=k.mult + b * n, trained=k.trained + c * n))
     table = replace(table, knowers=tuple(knowers), discards=2)
+    hands = sample_hands(table.deck_key)
     total = 0
-    for i, hand in enumerate(sample_hands()):
+    for i, hand in enumerate(hands):
         now = Round(sorted(hand, key=high_first), table, 1, 1 if i % 3 == 0 else 2, 2)
         total += max(evaluate(p, now.table).score for p in proposals(now.cards, now)) ** .5
-    return total / len(sample_hands())
+    return total / len(hands)
+
+
+def effective_hand_freq(hand: str, table) -> float:
+    """结合对手牌堆模型与当前构筑估算牌型出现频率。"""
+    freq = HAND_FREQ.get(hand, 0.02)
+    profile = table.profile
+    if hand in PAIRS:
+        freq *= profile.pair_freq_mult
+    if hand in FLUSHES:
+        freq *= profile.flush_freq_mult
+    names = table.names
+    if hand in PAIRS and (names & _PAIR_KNOWERS):
+        freq *= 1.25
+    if hand in FLUSHES and (names & _FLUSH_KNOWERS):
+        freq *= 1.35
+    if hand in RUNS and (names & _RUN_KNOWERS):
+        freq *= 1.35
+    return min(1.0, freq)
+
+
+def knower_trigger_freq(name: str, table) -> float:
+    """估算知情者在当前对手牌堆和构筑下的有效触发频率（0..1）。"""
+    if name in table.profile.avoid_knowers:
+        return 0.0
+    if name in _UNIVERSAL_KNOWERS:
+        return 0.85
+    if name in _PAIR_KNOWERS:
+        base = 0.65 if name in ('双子之冠', '双射之冠', '孪生之冠', '二进之冠') else 0.35
+        return min(1.0, base * table.profile.pair_freq_mult)
+    if name in _FLUSH_KNOWERS:
+        base = 0.45 if name in SUIT_CARDS else 0.28
+        if table.names & _FLUSH_KNOWERS:
+            base *= 1.35
+        return min(1.0, base * table.profile.flush_freq_mult)
+    if name in _RUN_KNOWERS:
+        base = 0.22
+        if table.names & _RUN_KNOWERS:
+            base *= 1.4
+        return min(1.0, base)
+    return 0.5
+
+
+def score_lager(name: str, price: int, table) -> tuple[float, float]:
+    """返回拉格的 (相对涨幅, hand_freq * rel_gain / price 综合得分)。"""
+    hand, chips, mult = LAGERS[name]
+    a, b = table.levels.get(hand, BASE[hand])
+    rel_gain = ((a + chips) * (b + mult)) / max(1, a * b) - 1.0
+    freq = effective_hand_freq(hand, table)
+    return rel_gain, freq * rel_gain / max(1, price)
+
+
+def score_knower(new_knower: Knower, price: int, table, left: int = 0, base_strength: float | None = None) -> tuple[float, float]:
+    """返回知情者的 (相对涨幅, hand_freq * rel_gain / price 综合得分)。"""
+    if new_knower.name in table.profile.avoid_knowers:
+        return 0.0, 0.0
+    now = base_strength if base_strength is not None else strength(table, left)
+    after = replace(table, knowers=(*table.knowers, new_knower))
+    rel_gain = strength(after, left) / max(1e-9, now) - 1.0
+    freq = knower_trigger_freq(new_knower.name, table)
+    return rel_gain, freq * rel_gain / max(1, price)
 
 
 def core(text):
@@ -239,6 +317,7 @@ def deal(items, cash, table, room, left, swap=False):
     if not cash:
         return None
     now, top = strength(table, left), None
+    avoid = table.profile.avoid_knowers
     for item in items:
         name, price, x, y, desc = item
         name = identify(name, desc)
@@ -247,28 +326,49 @@ def deal(items, cash, table, room, left, swap=False):
         options = []
         if name in LAGERS:
             hand, chips, mult = LAGERS[name]
+            if cash < LOW_CLUE_LIMIT and (hand in LOW_PROB_HANDS or price >= 6):
+                continue
             a, b = table.levels.get(hand, BASE[hand])
-            options.append((None, price, LAGER_FLOOR, replace(
-                table, levels={**table.levels, hand: (a + chips, b + mult)}, upgrades=table.upgrades + 1)))
-        elif name not in table.names:
+            after = replace(table, levels={**table.levels, hand: (a + chips, b + mult)}, upgrades=table.upgrades + 1)
+            rel_gain, worth = score_lager(name, price, table)
+            sim_gain = strength(after, left) / now - 1
+            if sim_gain >= LAGER_FLOOR:
+                options.append((None, price, sim_gain, worth))
+        elif name not in table.names and name not in avoid:
+            freq = knower_trigger_freq(name, table)
+            if cash < LOW_CLUE_LIMIT and freq < 0.25 and price >= 8:
+                continue
             new = knower(name, price, desc)
             if room:
-                options.append((None, price, CARD_FLOOR, replace(table, knowers=(*table.knowers, new))))
+                after = replace(table, knowers=(*table.knowers, new))
+                rel_gain = strength(after, left) / now - 1
+                worth = freq * rel_gain / max(1, price)
+                if rel_gain >= CARD_FLOOR:
+                    options.append((None, price, rel_gain, worth))
             elif room == 0 and swap:
                 for i, old in enumerate(table.knowers):
                     back = refund(old)
                     if back is not None:
                         kept = table.knowers[:i] + table.knowers[i + 1:]
-                        options.append((i, price - back, CARD_FLOOR, replace(table, knowers=(*kept, new))))
-        for sell, cost, floor, after in options:
+                        after = replace(table, knowers=(*kept, new))
+                        rel_gain = strength(after, left) / now - 1
+                        cost = price - back
+                        worth = freq * rel_gain / max(1, cost)
+                        if rel_gain >= CARD_FLOOR:
+                            options.append((i, cost, rel_gain, worth))
+        for sell, cost, gain, worth in options:
             if cost > cash:
                 continue
-            gain = strength(after, left) / now - 1
-            worth = gain / max(1, cost) ** .5
-            if gain >= floor and (top is None or worth > top.worth):
+            if top is None or worth > top.worth:
                 top = Deal((name, price, x, y, desc), gain, worth, sell)
     return top
 
 
-def should_reroll(cash, price, rolls):
-    return price is not None and cash is not None and rolls < ROLLS and cash >= max(ROLL_FROM, price)
+def should_reroll(cash, price, rolls, room=None, left=None):
+    if price is None or price <= 0 or cash is None or rolls >= ROLLS:
+        return False
+    if room is not None:
+        if room > 0:
+            return cash >= max(10, price)
+        return cash >= max(18, price) and (left is None or left > 2)
+    return cash >= max(ROLL_FROM, price)

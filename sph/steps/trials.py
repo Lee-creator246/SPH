@@ -13,7 +13,7 @@ from ..game import Game, Stuck
 from ..reading import Box, Page, Word, closeup
 from .rewards import is_on, open_roam
 
-SIDE: Box = (170, 260, 345, 600)            # 左边的分类
+SIDE: Box = (160, 220, 355, 640)            # 左边的分类
 CARDS: Box = (350, 190, 1270, 620)          # 右边的副本
 GROUPS = {
     '日常筹备': ('资金筹集', '实战锻炼', '动机分析'),
@@ -79,7 +79,13 @@ def open_trials(game: Game) -> None:
 
 def card_button(page: Page, name: str, tall: bool = False) -> Word | None:
     """副本 name 的「前往」。卡片有三种排法：按钮在名字下面、同行右边，或重案回顾的竖卡底部。"""
-    title = pick([w for w in page.all('.', CARDS) if w.text != '前往'], name)
+    candidates = [w for w in page.all('.', CARDS) if w.text != '前往']
+    exact = [w for w in candidates if w.text == name]
+    if len(exact) == 1:
+        title = exact[0]
+    else:
+        sub = [w for w in candidates if name in w.text]
+        title = sub[0] if len(sub) == 1 else pick(candidates, name)
     if title is None:
         return None
     near = [w for w in page.all('^前往$', CARDS)
@@ -88,19 +94,46 @@ def card_button(page: Page, name: str, tall: bool = False) -> Word | None:
     return min(near, key=lambda w: abs(w.x - title.x) + abs(w.y - title.y)) if near else None
 
 
+def _group_visible(page: Page, group: str) -> bool:
+    names = GROUPS.get(group, ())
+    if not names:
+        return True
+    candidates = [w for w in page.all('.', CARDS) if w.text != '前往']
+    for n in names:
+        if any(w.text == n or n in w.text for w in candidates) or pick(candidates, n) is not None:
+            return True
+    return False
+
+
 def open_card(game: Game, group: str, name: str) -> None:
     """在历练列表里点副本 name 的「前往」。点到为止，后面是哪一页由调用的人看。"""
     open_trials(game)
     tall = group == '重案回顾'
     tab = lambda page: page.one(f'^{group}$', SIDE) or pick(page.all('.', SIDE), group)
-    if game.wait(tab, 3.):
-        game.hit(tab)
-        game.pause_for(.4)
-    for turn in range(4):
-        if turn:
-            game.scroll((760, 430), -4)
-        if game.wait(lambda page: card_button(page, name, tall), 3.):
+    for _ in range(3):
+        if game.wait(tab, 3.):
+            game.hit(tab)
+            game.pause_for(.4)
+            if game.wait(lambda page: _group_visible(page, group), 1.5):
+                break
+        else:
+            break
+
+    def try_click() -> bool:
+        if game.wait(lambda page: card_button(page, name, tall), 2.):
             game.until(lambda page: game.click(word, page) if (word := card_button(page, name, tall)) else False,
                        lambda page: pages.recognize(page) != 'trials', f'打开「{name}」', seconds=6.)
+            return True
+        return False
+
+    for turn in range(6):
+        if turn:
+            game.scroll((760, 430), -4)
+        if try_click():
             return
+    # 若列表一开始就被滚在下方，回滚到顶部再查一次
+    game.scroll((760, 430), 10)
+    game.pause_for(.4)
+    if try_click():
+        return
     raise Stuck(f'历练列表里没找到「{name}」')

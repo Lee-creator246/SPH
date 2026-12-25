@@ -297,13 +297,15 @@ class Launch:
                 if already and leaving.owner(now):
                     return True
                 game.home()
-            elif already and not restarting and unknown >= 3:
-                unknown = 0
-                game.home()
-                idle.renew()
-                calm.renew()
-                before = None
-                continue
+            elif unknown >= 3:
+                game._archive_unknown(page, 'launch')
+                if already and not restarting:
+                    unknown = 0
+                    game.home()
+                    idle.renew()
+                    calm.renew()
+                    before = None
+                    continue
             if restarting:
                 idle.renew()
                 if restart_wait.over:

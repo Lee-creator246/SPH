@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from dragon.catalog import BY_ID, STEPS, defaults
-from dragon.contracts import QueueConfig, QueueItem, Status, StepResult
+from dragon.contracts import QueueConfig, QueueItem, RecordStatus, Status, StepResult
 from dragon import store
 
 
@@ -350,6 +350,62 @@ class ProgressStoreTest(unittest.TestCase):
         with self.assertLogs('dragon.store', level='WARNING'):
             self.assertIsNone(prog.get('training'))
         self.assertTrue((self.state_dir / 'progress.json.bad').is_file())
+
+    def test_on_fail_policy_roundtrip_in_dragon_json(self):
+        cfg = store.load_config(self.cfg_dir)
+        by_id = {i.id: i for i in cfg.items}
+        by_id['training'].on_fail = 'stop'
+        by_id['estate'].on_fail = 'skip'
+        by_id['rewards'].on_fail = 'invalid_value'
+        store.save_config(self.cfg_dir, cfg)
+
+        loaded = {i.id: i for i in store.load_config(self.cfg_dir).items}
+        self.assertEqual(loaded['training'].on_fail, 'stop')
+        self.assertEqual(loaded['estate'].on_fail, 'skip')
+        self.assertEqual(loaded['rewards'].on_fail, '')
+
+    def test_fine_grained_statuses_and_crashed_running_reloads_as_retry(self):
+        clock = [datetime(2026, 12, 17, 8, 0, tzinfo=BJ)]
+        prog = store.Progress(self.state_dir, reset_hour=5, now=lambda: clock[0])
+
+        self.assertEqual(prog.status('rewards'), RecordStatus.WAIT)
+        prog.mark_running('rewards', '领取日常奖励')
+        self.assertEqual(prog.status('rewards'), RecordStatus.RUNNING)
+        self.assertEqual(prog.should_skip('rewards'), (False, ''))
+
+        # 模拟进程崩溃后重新打开：running 必须重载为 retry
+        reloaded = store.Progress(self.state_dir, reset_hour=5, now=lambda: clock[0])
+        self.assertEqual(reloaded.status('rewards'), RecordStatus.RETRY)
+        self.assertEqual(reloaded.should_skip('rewards'), (False, ''))
+
+        # partial 允许当天继续跑；done 跳过；downgrade 只降级不升级
+        reloaded.put('rewards', StepResult(Status.PARTIAL, '活跃 80/100', data={'activity': 80}))
+        self.assertEqual(reloaded.status('rewards'), RecordStatus.PARTIAL)
+        self.assertEqual(reloaded.should_skip('rewards'), (False, ''))
+        self.assertFalse(reloaded.downgrade('rewards', RecordStatus.RETRY, '不降非 done'))
+
+        reloaded.put('rewards', StepResult(Status.OK, '活跃 100/100', data={'activity': 100}))
+        self.assertEqual(reloaded.status('rewards'), RecordStatus.DONE)
+        self.assertEqual(reloaded.should_skip('rewards'), (True, '今天已完成'))
+        self.assertTrue(reloaded.downgrade('rewards', RecordStatus.PARTIAL, '复核降级'))
+        self.assertEqual(reloaded.status('rewards'), RecordStatus.PARTIAL)
+
+    def test_legacy_progress_json_without_state_field_is_backward_compatible(self):
+        clock = [datetime(2026, 12, 17, 8, 0, tzinfo=BJ)]
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        legacy = {
+            'day': '2026-12-17',
+            'steps': {
+                'rewards': {'status': 'ok', 'message': '领完', 'uncertain': False, 'data': {'points': 100}},
+                'coffee': {'status': 'failed', 'message': '未确认', 'uncertain': True, 'data': {}},
+            },
+        }
+        (self.state_dir / 'progress.json').write_text(json.dumps(legacy, ensure_ascii=False), encoding='utf-8')
+        prog = store.Progress(self.state_dir, reset_hour=5, now=lambda: clock[0])
+        self.assertEqual(prog.status('rewards'), RecordStatus.DONE)
+        self.assertEqual(prog.should_skip('rewards'), (True, '今天已完成'))
+        self.assertEqual(prog.status('coffee'), RecordStatus.FAIL)
+        self.assertEqual(prog.should_skip('coffee')[0], True)
 
     def test_no_pyside6_imported(self):
         code = 'import sys, dragon.store; assert not any(k.startswith("PySide6") for k in sys.modules)'

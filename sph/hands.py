@@ -160,9 +160,15 @@ class Win32Port:
 class Hands:
     """按下去的都记着，停止、出错时一次松开。"""
 
-    def __init__(self, port=None, sleep: Callable[[float], object] = time.sleep):
+    CLICK_RETRIES = 3
+    IDLE_JITTER = 3
+    IDLE_CHECKS = 6
+    IDLE_STEP = 0.03
+
+    def __init__(self, port=None, sleep: Callable[[float], object] = time.sleep, restore_cursor: bool = False):
         self.port = port or Win32Port()
         self.sleep = sleep                  # 换成能被「停止」打断的等待
+        self.restore_cursor = restore_cursor
         self.held: set[tuple[str, str]] = set()
         self._lock = threading.RLock()
 
@@ -226,8 +232,20 @@ class Hands:
         finally:
             self.lift(name)
 
+    def _wait_cursor_idle(self, hwnd: int) -> tuple[int, int] | None:
+        """等待用户鼠标停稳（抖动 <= IDLE_JITTER 像素）。超时仍未停稳返回 None。"""
+        p0 = self.port.where()
+        for _ in range(self.IDLE_CHECKS):
+            self._guard(hwnd)
+            self.sleep(self.IDLE_STEP)
+            p1 = self.port.where()
+            if abs(p1[0] - p0[0]) <= self.IDLE_JITTER and abs(p1[1] - p0[1]) <= self.IDLE_JITTER:
+                return p1
+            p0 = p1
+        return None
+
     def click(self, hwnd: int, x: int, y: int, button: str = 'left') -> None:
-        """x、y 是窗口里的像素。移过去停一下再按：移动和按下挤在一起时，游戏会当成点在旧位置。"""
+        """x、y 是窗口里的像素。移过去停一下再按，冲突时温和重试最多 3 次，点完还原光标位置。"""
         self._guard(hwnd)
         left, top = self.port.origin(hwnd)
         sx, sy = left + x, top + y
@@ -235,17 +253,48 @@ class Hands:
         if check and not check(hwnd, sx, sy):
             self.release()
             raise LostFocus('点击位置被其他窗口遮挡')
-        self.port.move(sx, sy)
-        self.sleep(random.uniform(.05, .09))
-        cx, cy = self.port.where()
-        if abs(cx - sx) > 3 or abs(cy - sy) > 3:
-            log.warning('鼠标落点偏差：目标=(%d, %d) 实际=(%d, %d)', sx, sy, cx, cy)
-            self.release()
-            raise LostFocus('鼠标被移开了')     # 用户正在用鼠标，这一下不点
-        if check and not check(hwnd, cx, cy):
-            self.release()
-            raise LostFocus('点击位置被其他窗口遮挡')
-        self.tap(hwnd, button)
+
+        last_pos = (sx, sy)
+        for attempt in range(self.CLICK_RETRIES):
+            self._guard(hwnd)
+            idle_pos = self._wait_cursor_idle(hwnd)
+            if idle_pos is None:
+                if attempt < self.CLICK_RETRIES - 1:
+                    self.sleep(0.1)
+                    continue
+                log.warning('用户正在移动鼠标，放弃本次点击')
+                self.release()
+                raise LostFocus('鼠标被移开了')
+            orig_x, orig_y = idle_pos
+            self.port.move(sx, sy)
+            self.sleep(random.uniform(.05, .09))
+            cx, cy = self.port.where()
+            last_pos = (cx, cy)
+            if abs(cx - sx) > self.IDLE_JITTER or abs(cy - sy) > self.IDLE_JITTER:
+                if attempt < self.CLICK_RETRIES - 1:
+                    self.sleep(0.1)
+                    continue
+                log.warning('鼠标落点偏差：目标=(%d, %d) 实际=(%d, %d)', sx, sy, cx, cy)
+                self.release()
+                raise LostFocus('鼠标被移开了')     # 用户正在用鼠标，这一下不点
+            if check and not check(hwnd, cx, cy):
+                self.release()
+                raise LostFocus('点击位置被其他窗口遮挡')
+            self.tap(hwnd, button)
+            if self.restore_cursor:
+                try:
+                    self.sleep(0.06)
+                    if self.port.ready(hwnd):
+                        ax, ay = self.port.where()
+                        rx, ry = orig_x + (ax - cx), orig_y + (ay - cy)
+                        if (rx, ry) != (ax, ay):
+                            self.port.move(rx, ry)
+                except Exception:
+                    pass
+            return
+        log.warning('鼠标落点偏差：目标=(%d, %d) 实际=(%d, %d)', sx, sy, last_pos[0], last_pos[1])
+        self.release()
+        raise LostFocus('鼠标被移开了')
 
     def drag(self, hwnd: int, start: tuple[int, int], end: tuple[int, int]) -> None:
         """按住左键慢慢拖过去。拖太快游戏会当成点一下。"""

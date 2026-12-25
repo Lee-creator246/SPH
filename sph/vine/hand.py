@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from typing import Sequence
 
 import cv2
 import numpy as np
@@ -60,50 +62,79 @@ def places(count: int) -> list[float]:
     return [left + step * i for i in range(count)]
 
 
-def _match_rank(ink: np.ndarray, templates: dict[str, np.ndarray]) -> tuple[str, float]:
+def _match_rank_detail(ink: np.ndarray, templates: dict[str, np.ndarray]) -> tuple[str, float, str]:
     h, w = ink.shape[:2]
     scores = []
     for rank, tpl in templates.items():
         if tpl.shape[0] <= h and tpl.shape[1] <= w:
             scores.append((float(cv2.matchTemplate(ink, tpl, cv2.TM_CCOEFF_NORMED).max()), rank))
     if len(scores) < 2:
-        return '', 0.
+        return '', 0., ''
     scores.sort(reverse=True)
     best, second = scores[:2]
-    return (best[1], best[0]) if best[0] >= SURE and best[0] - second[0] >= AHEAD else ('', best[0])
+    sure = best[0] >= SURE and best[0] - second[0] >= AHEAD
+    return (best[1] if sure else ''), best[0], best[1]
 
 
-def rank_at(image: np.ndarray, x: float, y: float, raised: bool) -> tuple[str, float]:
-    """(x, y) 是牌的左上角。在附近几个像素里找最像的点数；悬停或按下略放大时换比例补认。"""
-    x, y = round(x) - 14, round(y) - 6
-    patch = image[max(0, y):y + 62, max(0, x):x + 72]
+def _match_rank(ink: np.ndarray, templates: dict[str, np.ndarray]) -> tuple[str, float]:
+    rank, score, _ = _match_rank_detail(ink, templates)
+    return rank, score
+
+
+def _extract_ink(patch: np.ndarray) -> np.ndarray | None:
     if patch.size == 0:
-        return '', 0.
+        return None
     ink = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY)
     paper = np.percentile(ink, 85)
     if paper < 70:                          # 没有白底，不是牌
-        return '', 0.
+        return None
     ink = np.where(ink < paper * .52, 255, 0).astype(np.uint8)
-    ink = cv2.GaussianBlur(ink, (3, 3), 0)
-    scales = (GROWN, 1.06, 1.20) if raised else (1., 1.06, GROWN)
-    top_score = 0.
+    return cv2.GaussianBlur(ink, (3, 3), 0)
+
+
+def _match_scales(ink: np.ndarray, scales: tuple[float, ...]) -> tuple[str, float, str]:
+    top_score, top_cand = 0., ''
     for scale in scales:
-        rank, score = _match_rank(ink, _glyphs_at(scale))
+        rank, score, cand = _match_rank_detail(ink, _glyphs_at(scale))
         if rank:
-            return rank, score
+            return rank, score, cand
         if score > top_score:
-            top_score = score
-    return '', top_score
+            top_score, top_cand = score, cand
+    return '', top_score, top_cand
 
 
-def suit_at(image: np.ndarray, x: float, y: float, step: float) -> str:
-    """牌面中间图案的颜色。没有花色颜色占多数就返回空；盖了印记变淡时放宽饱和度补认。"""
-    x, y = round(x), round(y)
-    patch = image[y + 60:y + 145, x + 12:x + round(min(step, WIDTH)) - 8]
+def rank_at(image: np.ndarray, x: float, y: float, raised: bool, step: float = WIDTH) -> tuple[str, float]:
+    """(x, y) 是牌的左上角。未抬起且遮挡较小时用旋转 180° 的右下角互相印证，双角冲突则判未知。"""
+    ix, iy = round(x), round(y)
+    tl_patch = image[max(0, iy - 6):iy + 56, max(0, ix - 14):ix + 58]
+    tl_ink = _extract_ink(tl_patch)
+    if tl_ink is None:
+        return '', 0.
+    scales = (GROWN, 1.06, 1.20) if raised else (1., 1.06, GROWN)
+    tl_rank, tl_score, tl_cand = _match_scales(tl_ink, scales)
+
+    # 未抬起且未严重叠压时，尝试用右下角（旋转 180°）做双角印证
+    if not raised and step >= WIDTH * .9:
+        br_y1, br_y2 = iy + 114, iy + 176
+        br_x1, br_x2 = ix + WIDTH - 58, ix + WIDTH + 14
+        if br_y2 <= image.shape[0] and br_x2 <= image.shape[1] and br_x1 >= 0:
+            br_ink = _extract_ink(image[br_y1:br_y2, br_x1:br_x2])
+            if br_ink is not None:
+                br_rot = cv2.rotate(br_ink, cv2.ROTATE_180)
+                br_rank, br_score, _ = _match_scales(br_rot, (1., 1.06))
+                if tl_rank and br_rank and br_rank != tl_rank:
+                    return '', 0.           # 双角明确冲突，拒绝猜测
+                if not tl_rank and br_rank and br_rank == tl_cand and tl_score >= SURE - .06:
+                    return br_rank, max(tl_score, br_score)
+
+    return tl_rank, tl_score
+
+
+def _vote_suit_patch(patch: np.ndarray, thresholds=((70, 60, .6), (35, 50, .65))) -> str:
     if patch.size == 0:
         return ''
     hue, colour, light = (c.astype(int) for c in cv2.split(cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)))
-    for min_sat, min_px, share in ((70, 60, .6), (35, 50, .65)):
+    for min_sat, min_px, share in thresholds:
         strong = (colour > min_sat) & (light > 30)
         chosen = hue[strong]
         if len(chosen) < min_px:
@@ -116,6 +147,48 @@ def suit_at(image: np.ndarray, x: float, y: float, step: float) -> str:
     return ''
 
 
+def suit_at(image: np.ndarray, x: float, y: float, step: float) -> str:
+    """牌面中间图案的颜色：三区投票（至少两区一致）优先，稀疏时回退整块高置信判定。"""
+    x, y = round(x), round(y)
+    patch = image[y + 60:y + 145, x + 12:x + round(min(step, WIDTH)) - 8]
+    if patch.size == 0:
+        return ''
+    h = patch.shape[0]
+    if h >= 36:
+        step_h = h // 3
+        zone_votes = [
+            _vote_suit_patch(patch[i * step_h:(i + 1) * step_h if i < 2 else h], ((70, 20, .6), (35, 16, .65)))
+            for i in range(3)
+        ]
+        valid = [v for v in zone_votes if v]
+        if len(valid) >= 2:
+            top_suit, top_cnt = Counter(valid).most_common(1)[0]
+            if top_cnt >= 2:
+                return top_suit
+            return ''                       # 多个区域明确给出不同花色，拒绝猜测
+    return _vote_suit_patch(patch)
+
+
+def vote_hand(frames: Sequence[list[Card] | None], min_frames: int = 3, quorum: float = 0.7) -> list[Card] | None:
+    """多帧手牌多数决：至少 min_frames 帧有效、各帧张数一致，且每格达到 quorum 占比才采信。"""
+    valid = [f for f in frames if f]
+    if len(valid) < min_frames:
+        return None
+    count = len(valid[0])
+    if any(len(f) != count for f in valid):
+        return None
+    need = quorum * len(valid)
+    consensus: list[Card] = []
+    for i in range(count):
+        tally = Counter((f[i].face, f[i].raised) for f in valid)
+        (face, raised), hits = tally.most_common(1)[0]
+        if hits + 1e-9 < need:
+            return None
+        latest = next(f[i] for f in reversed(valid) if f[i].face == face and f[i].raised == raised)
+        consensus.append(latest)
+    return consensus
+
+
 def read_hand(image: np.ndarray, count: int) -> list[Card] | None:
     """认出 count 张牌；有一张没把握就返回 None，不猜。image 是裁掉黑边的画面。"""
     if not 1 <= count <= 12:
@@ -125,8 +198,8 @@ def read_hand(image: np.ndarray, count: int) -> list[Card] | None:
     spots, cards = places(count), []
     step = spots[1] - spots[0] if count > 1 else WIDTH
     for x in spots:
-        down = rank_at(image, x, TOP, False)
-        up = rank_at(image, x - 6, TOP - LIFT, True)
+        down = rank_at(image, x, TOP, False, step)
+        up = rank_at(image, x - 6, TOP - LIFT, True, step)
         if bool(down[0]) == bool(up[0]) and abs(down[1] - up[1]) < .1:
             return None
         raised = up[1] > down[1]

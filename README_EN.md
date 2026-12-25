@@ -26,13 +26,16 @@ Clicking **Start Itinerary** launches the game (or safely returns to the overwor
 | Stamina / Trials (`training`) | Runs weekly bosses first, then spends remaining stamina on chosen dungeons | Stamina |
 | Estate Dispatch (`estate`) | Collects estate income, claims assist rewards, and re-dispatches | None |
 | Coffee Workshop (`coffee`) | Automated coffee-making minigame | Leisure trips (optional) |
-| Red Vine (`vine`) | Automated card game | Leisure trips (claiming disabled by default) |
+| Red Vine (`vine`) | Automated card game (Repeat / Continuous Challenge / Advance modes; instant mid-match takeover) | Leisure trips (claiming disabled by default) |
 | Partner Gifts (`gift`) | Sends preferred gifts to selected characters; optional shop restock | Gifts & in-game coins |
 | Daily Rewards (`rewards`) | Claims activity milestones, Battle Pass tasks, stage plans, and mail | None by default |
 | Hilbert Hotel (`hotel`) | Card picking, combat, door navigation, supply shop, checkout, and weekly rewards | In-run vouchers only (optional stamina incentive switch, off by default) |
 
-- Drag to reorder tasks, toggle any item on/off, or run individual steps from the **Single Task** tab (plus helpers for auto-combat, dialogue skipping, and quest following).
-- Supports CLI invocation for schedulers such as [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS).
+- Drag to reorder tasks, toggle any item on/off, switch between **multiple profiles** (no credentials stored), and toggle **English / 简体中文** UI live without restarting.
+- Run individual steps from the **Single Task** tab (plus helpers for auto-combat, dialogue skipping, and quest following).
+- **Anti-capture Bounding-Box Overlay & Visual Servoing**: Press `F12` to toggle live detection boxes (`WDA_EXCLUDEFROMCAPTURE`, invisible to screen capture) alongside continuous move-and-turn navigation with visual stuck recovery.
+- **Unattended Reliability**: Single-instance mutex, anti-sleep, per-step failure policies (`stop`/`skip`/`continue`), frame-freeze & repeated-click stuck detection, post-run actions (`close_game`/`shutdown`/`sleep`/`hibernate`), unified exit codes, and `--from <step>` resume for [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS).
+- **Diagnostics & Updater**: Auto-archives deduplicated unknown screens, one-click UID-masked diagnostic zip export, and non-blocking GitHub Release update checks.
 
 ![Single Task UI with demo data](assets/readme/single.png)
 
@@ -72,6 +75,7 @@ python -m venv .venv
 
 | Key | Action |
 | --- | --- |
+| `F12` | Cycle overlay mode (`off` / `status` / `debug_boxes`, capture-excluded) |
 | `F10` | Pause / resume (also pauses the game via `Esc` during combat) |
 | `F8` | Emergency stop and release all held keys |
 

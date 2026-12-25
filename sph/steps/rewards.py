@@ -48,11 +48,13 @@ def close_gains(game: Game, back: str = '') -> None:
 
 def activity(page: Page) -> int | None:
     """左下角的大数字，今天的活跃度（实机可超过 100，如 160、206；0 常需放大才读得清）。"""
-    word = page.one(r'^\d{1,3}$', (195, 505, 312, 578))
-    if word and int(word.text) <= 300:
-        return int(word.text)
+    word = page.one(r'^\d{1,3}(?:/\d{2,3})?$', (195, 505, 312, 578))
+    if word:
+        val = int(word.text.split('/')[0])
+        if val <= 300:
+            return val
     if pages.recognize(page) == 'roam':
-        got = number(page, (218, 520, 290, 568), r'^\D?(\d{1,3})$')
+        got = number(page, (198, 508, 308, 576), r'^\D?(\d{1,3})(?:/\d{2,3})?$')
         if got and got[0] <= 300:
             return got[0]
     return None
@@ -112,6 +114,7 @@ def roam(game: Game) -> int:
     now = twice(game, activity, 4.)
     if now is None:
         raise Stuck('没读到今天的活跃度')
+    game.facts['activity'] = now
     for mark in sorted(m for m in MARKS if m <= now):
         y = MARKS[mark]
         if not game.hit(lambda p: (220, y) if pages.recognize(p) == 'roam' and not taken(p, y) else None):
@@ -223,6 +226,13 @@ def run(game: Game, params) -> str:
     item, drink = params.get('consumable', False), params.get('coffee', False)
     if (item or drink) and top_up(game, item, drink):
         count += roam(game)
+    act = game.facts.get('activity')
+    if hasattr(game.ctx, 'observe'):
+        game.ctx.observe('rewards', activity=act, activity_checked=True)
+    if act is None or act < FULL_ACTIVITY:
+        if hasattr(game.ctx, 'mark_partial'):
+            reason = f'活跃度 {act}/{FULL_ACTIVITY}' if act is not None else '活跃度未读出'
+            game.ctx.mark_partial('rewards', reason, {'activity': act})
     count += stages(game)
     count += battle_pass(game)
     if params.get('mail', True):

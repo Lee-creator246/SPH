@@ -537,6 +537,83 @@ class DragonPageTest(unittest.TestCase):
             self.assertEqual(isDarkTheme(), dark)
             self.assertEqual(prefs.load(paths.CONFIG).theme, theme.currentData())
 
+    def test_profile_switcher_create_clone_switch_and_delete(self):
+        v = self.view
+        self.assertEqual(v.profile_box.currentData(), '默认')
+        self.assertFalse(v.profile_del_btn.isEnabled())
+
+        v.panels['training'].param_widgets['reserve'].setValue(90)
+        with patch('dragon.page.QInputDialog.getText', return_value=('周末方案', True)):
+            v.profile_clone_btn.click()
+        self.assertEqual(v.profile_box.currentData(), '周末方案')
+        self.assertTrue(v.profile_del_btn.isEnabled())
+        self.assertEqual(v._item('training').params['reserve'], 90)
+
+        with patch('dragon.page.QInputDialog.getText', return_value=('新建方案', True)):
+            v.profile_new_btn.click()
+        self.assertEqual(v.profile_box.currentData(), '新建方案')
+        self.assertEqual(v._item('training').params['reserve'], 0)
+
+        # 切回默认方案，参数恢复为 90
+        self.assertTrue(v.switch_profile('默认'))
+        self.assertEqual(v._item('training').params['reserve'], 90)
+
+        # 切到新建方案并删除，自动回退且从列表移除
+        self.assertTrue(v.switch_profile('新建方案'))
+        with patch('dragon.page.QMessageBox.question', return_value=QMessageBox.Yes):
+            v.profile_del_btn.click()
+        self.assertNotIn('新建方案', v.profiles.list_profiles())
+
+    def test_settings_controls_persist_and_f12_toggles_debug_overlay(self):
+        from dragon.window import F12
+        p = self.p
+        s = p.pages['settings']
+
+        # 做完后动作与单步失败策略落盘保存
+        s.after_run_box.setCurrentIndex(3)   # shutdown
+        s.on_fail_box.setCurrentIndex(0)     # stop
+        loaded = prefs.load(paths.CONFIG)
+        self.assertEqual(loaded.after_run, 'shutdown')
+        self.assertEqual(loaded.on_fail, 'stop')
+
+        # F12 切换调试识别框，同步设置开关与 overlay.set_mode（若存在）
+        modes = []
+        self.view.overlay.set_mode = modes.append
+        p._on_key(F12)
+        self.assertTrue(p.prefs.debug_overlay)
+        self.assertTrue(s.debug_overlay_switch.isChecked())
+        self.assertEqual(modes[-1], 'debug_boxes')
+
+        p._on_key(F12)
+        self.assertFalse(p.prefs.debug_overlay)
+        self.assertFalse(s.debug_overlay_switch.isChecked())
+        self.assertEqual(modes[-1], 'status')
+
+    def test_update_check_banners_and_diagnostic_export_button(self):
+        from dragon import evidence, updater
+        p = self.p
+        about = p.pages['about']
+        settings = p.pages['settings']
+
+        # 模拟更新检查返回新版本：关于页与设置页都显示提示且不自动执行任何文件
+        res = updater.UpdateResult('update_available', '1.0.0', '1.2.0', '修复若干问题',
+                                   'https://github.com/Lee-creator246/SPH/releases/tag/v1.2.0')
+        p.update_checked.emit(res)
+        self.qt.processEvents()
+        self.assertFalse(about.update_banner.isHidden())
+        self.assertIn('1.2.0', about.update_banner_title.text())
+        self.assertFalse(settings.open_release_btn.isHidden())
+
+        # 一键导出诊断包按钮调用 dragon.evidence.export_diagnostic_zip
+        fake_zip = self.root / 'diag.zip'
+        fake_zip.write_bytes(b'PK')
+        with patch.object(evidence, 'export_diagnostic_zip', create=True, return_value=fake_zip) as export_fn, \
+             patch('dragon.settings.open_folder') as open_fn:
+            settings.export_diag_btn.click()
+            export_fn.assert_called_once_with()
+            open_fn.assert_called_once_with(fake_zip.parent)
+            self.assertIn('diag.zip', settings.diag_status_lbl.text())
+
 
 if __name__ == '__main__':
     unittest.main()

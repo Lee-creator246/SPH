@@ -533,6 +533,12 @@ class Banner(QWidget):
         self.setFixedHeight(int(size * 2.35))     # 花体的 g、f、J 尾巴很长，矮了会被切平
         self.setMinimumWidth(int(QFontMetricsF(font(size, True)).horizontalAdvance(text)) + 24)
 
+    def set_text(self, text: str):
+        self.text = text
+        self.setAccessibleName(text)
+        self.setMinimumWidth(int(QFontMetricsF(font(self.size_, True)).horizontalAdvance(text)) + 24)
+        self.update()
+
     def sizeHint(self):
         wide = QFontMetricsF(latin('script', int(self.size_ * 1.95))).horizontalAdvance(self.latin_text)
         size = self.minimumSize()
@@ -572,6 +578,14 @@ class Heading(QWidget):
         wide = max(QFontMetricsF(font(size, True)).horizontalAdvance(text) + 14,
                    QFontMetricsF(latin('caps', 8)).horizontalAdvance(self.latin_text))
         self.setFixedSize(int(wide) + 6, int(size * 1.35) + 12)
+
+    def set_text(self, text: str):
+        self.text = text
+        self.setAccessibleName(text)
+        wide = max(QFontMetricsF(font(self.size_, True)).horizontalAdvance(text) + 14,
+                   QFontMetricsF(latin('caps', 8)).horizontalAdvance(self.latin_text))
+        self.setFixedSize(int(wide) + 6, int(self.size_ * 1.35) + 12)
+        self.update()
 
     def paintEvent(self, _event):
         c = colors()

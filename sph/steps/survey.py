@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from ..game import Game, Old, Stuck
 from ..reading import FULL, Box, Page
-from .rewards import activity, open_roam
+from .rewards import MARKS, activity, open_roam, taken
 from .trials import alike, balance, open_card, open_trials, twice, weekly_left
 
 LIST: Box = (350, 190, 700, 600)            # 任务名和进度
@@ -39,6 +39,7 @@ class Found:
     energy: int | None = None
     idle: int | None = None
     score: int | None = None                # 现在的活跃度
+    roam_claimed: bool = False              # 活跃 >= 100 且 5 档日常奖励均已打勾领取
     tasks: list[Task] = field(default_factory=list)
     weekly_left: int | None = None
     hotel_points: int | None = None
@@ -71,8 +72,10 @@ def look_roam(game: Game, found: Found) -> None:
     """活跃度已满 100 时直接返回；没满时翻页读全今天的活跃任务，避免后面算漏预计活跃度。"""
     open_roam(game)
     game.wait(lambda page: page.has('进度', LIST), 3.)
-    found.score = twice(game, activity, 3.)
+    found.score = twice(game, activity, 8.)
     if found.score is not None and found.score >= 100:
+        page = game.seen or game.look()
+        found.roam_claimed = all(taken(page, y) for y in MARKS.values())
         return
     seen: list[Task] = []
     for turn in range(5):

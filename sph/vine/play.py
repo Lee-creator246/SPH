@@ -10,10 +10,24 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import combinations
 
+from .fast import FastScorer, encode_card, encode_cards
 from .score import DECK, PAIRS, POINTS, RANKS, SUITS, evaluate, grow
 
 SAMPLES = (64, 128, 256)    # 推演次数：差距明显就不再加
+DISCARD_SAMPLES = 128       # 配对抽样弃牌评估的样本数
 GROWERS = frozenset(('双射之冠', '饱和集'))   # 同一回合内就会变强的卡
+
+
+def discard_threshold(discards: int, plays: int) -> float:
+    """按「剩余弃牌 - 剩余出牌」分档确定弃牌期望提升门槛。"""
+    margin = discards - plays
+    if margin >= 1:
+        return 1.06
+    if margin == 0:
+        return 1.18
+    if margin == -1:
+        return 1.28
+    return 1.35
 
 
 def high_first(card):
@@ -47,7 +61,8 @@ class Round:
         self.need, self.plays, self.discards = need, plays, discards
         self.names = self.table.names
         gone = Counter(c[:2] for c in (*self.cards, *seen))
-        self.pool = [c for c in DECK if not gone[c]]
+        deck_counts = Counter(self.table.deck)
+        self.pool = list((deck_counts - gone).elements())
 
     def groups(self, cards):
         ranks, suits = defaultdict(list), defaultdict(list)
@@ -81,8 +96,12 @@ def two_play_finish(moves, now, preferred):
     return None
 
 
-def redraw(now, goal, score):
-    """挑几张弃掉：每种留法都抽 16 次看能打多少分。不值得弃就返回空。"""
+def redraw(now, goal, score, samples: int = DISCARD_SAMPLES):
+    """挑几张弃掉：用位掩码快速计分做 128 次配对抽样。
+
+    多手时按剩余缺口 now.need 封顶求期望，并按「剩余弃牌 - 剩余出牌」分档门槛决定是否弃牌；
+    最后一手时优先比达标率，再比均分。不值得弃就返回空。
+    """
     cards = now.cards
     if len(now.pool) < 5:
         return ()
@@ -108,31 +127,100 @@ def redraw(now, goal, score):
         for rank, n in count.items():
             if n == 3:
                 keep(lambda i, c: c[0] == rank)
-    rng = random.Random(''.join(cards) + str(now.discards))
-    samples = [tuple(rng.sample(now.pool, 5)) for _ in range(16)]
+    if not options:
+        return ()
+
+    rng = random.Random(''.join(cards) + f'/{now.discards}/{now.plays}/{now.need}')
+    pool_codes = [encode_card(c) for c in now.pool]
+    card_codes = encode_cards(cards)
+    drawn = [tuple(rng.sample(pool_codes, 5)) for _ in range(samples)]
     table = replace(now.table, discards=now.discards - 1)
+    scorer = FastScorer(table)
+    final_play = now.plays == 1
+    cap = now.need
 
-    @lru_cache(maxsize=32768)
-    def value(combo):
-        return evaluate(combo, table).score
-
-    def capped(hand):
-        top = 0
-        for size in range(min(5, len(hand)), 0, -1):
-            for combo in combinations(hand, size):
-                top = max(top, value(combo))
-                if top >= goal:
-                    return goal
-        return top
-
-    best, chosen = (-1, -1), ()
+    best_rank, best_mean, best_clears, chosen = (-1.0, -1.0), -1.0, 0, ()
     for drop in sorted(options):
-        left = tuple(c for i, c in enumerate(cards) if i not in drop)
-        values = [capped(left + s[:len(drop)]) for s in samples]
-        rank = sum(v >= goal for v in values), sum(min(goal, v) for v in values) / len(values)
-        if rank > best:
-            best, chosen = rank, drop
-    return chosen if now.plays == 1 or best[1] > score * 1.06 else ()
+        drop_set = set(drop)
+        left_codes = tuple(c for i, c in enumerate(card_codes) if i not in drop_set)
+        k = len(drop)
+        clears = 0
+        total_capped = 0
+        for s in drawn:
+            v = scorer.best_hand_score(left_codes + s[:k], cap)
+            if v >= cap:
+                clears += 1
+                total_capped += cap
+            else:
+                total_capped += v
+        mean_capped = total_capped / samples
+        if final_play:
+            rank = (clears / samples, mean_capped)
+        else:
+            rank = (mean_capped, clears / samples)
+        if rank > best_rank:
+            best_rank, best_mean, best_clears, chosen = rank, mean_capped, clears, drop
+
+    if not chosen:
+        return ()
+    if final_play:
+        return chosen if best_clears > 0 or best_mean > score else ()
+    threshold = discard_threshold(now.discards, now.plays)
+    return chosen if best_mean > score * threshold else ()
+
+
+def pad_dead_cards(move, now, moves, reserved=frozenset()):
+    """无弃牌次数且剩 >=2 手时，顺带垫上不计分死牌换牌，不降分、不拆留牌潜力。"""
+    if now.discards > 0 or now.plays < 2 or '辐射' in now.names:
+        return move
+    if len(move.picks) >= 5 or len(move.result.used) >= 5:
+        return move
+    if move.score >= now.need:
+        return move
+
+    picked_set = set(move.picks)
+    left_indices = [i for i in range(len(now.cards)) if i not in picked_set and i not in reserved]
+    if not left_indices:
+        return move
+
+    # 识别需要保留的牌：对子、3张以上同花听牌、加冕的 K/Q
+    left_cards = [now.cards[i] for i in left_indices]
+    rank_cnt = Counter(c[0] for c in left_cards)
+    suit_groups = defaultdict(list)
+    for c in left_cards:
+        key = ('YR' if c[1] in 'YR' else 'BG') if '同盟' in now.names else c[1]
+        suit_groups[key].append(c)
+    keep_suits = {k for k, v in suit_groups.items() if len(v) >= 3}
+
+    candidates = []
+    for i in left_indices:
+        c = now.cards[i]
+        if rank_cnt[c[0]] >= 2:
+            continue
+        if '加冕' in now.names and c[0] in 'KQ':
+            continue
+        skey = ('YR' if c[1] in 'YR' else 'BG') if '同盟' in now.names else c[1]
+        if skey in keep_suits:
+            continue
+        candidates.append(i)
+
+    if not candidates:
+        return move
+    # 优先垫点数小的死牌
+    candidates.sort(key=lambda i: POINTS[now.cards[i][0]])
+    chosen = list(move.picks)
+    best_move = move
+    for idx in candidates:
+        if len(chosen) >= 5:
+            break
+        trial_picks = tuple(sorted((*chosen, idx)))
+        trial_cards = tuple(now.cards[i] for i in trial_picks)
+        trial_res = evaluate(trial_cards, now.table)
+        # 必须保持相同牌型且不降分（若有弃子/孤行/稳定结构则可能更高）
+        if trial_res.name == move.result.name and trial_res.score >= best_move.score:
+            chosen = list(trial_picks)
+            best_move = Move(trial_picks, trial_cards, trial_res)
+    return best_move
 
 
 def simple(now, moves):
@@ -165,7 +253,11 @@ def simple(now, moves):
         best = max((m for m in moves if m.score == score and m.result.name == best.result.name
                     and m.result.used == best.result.used), key=potential)
     if plays == 2 and not discards:
-        best = two_play_finish(moves, now, best) or best
+        finish = two_play_finish(moves, now, best)
+        if finish:
+            return 'play', finish.picks, finish
+    if plays >= 2 and not discards:
+        best = pad_dead_cards(best, now, moves)
     return 'play', best.picks, best
 
 
