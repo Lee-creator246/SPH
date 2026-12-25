@@ -1,0 +1,17 @@
+# 用 pip install --no-deps 安装：每个用到的包都写明版本。
+PySide6-Fluent-Widgets==1.11.3
+PySide6_Essentials==6.11.2
+PySideSix-Frameless-Window==0.8.2
+darkdetect==0.8.0
+numpy==2.4.6
+onnxocr-ppocrv5==0.0.22
+opencv-python==5.0.0.93
+openvino-telemetry==2026.5.1
+openvino==2026.3.0
+pillow==13.0.0
+pyclipper==1.4.0
+pywin32==311
+shapely==2.1.2
+shiboken6==6.11.2
+typing_extensions==4.16.0
+windows-capture==2.0.1

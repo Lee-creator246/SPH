@@ -1,0 +1,237 @@
+{
+  "baseline_size": [2730, 1536],
+  "startup": {
+    "countdown_seconds": 3.0,
+    "wait_for_first_step_seconds": 60.0
+  },
+  "capture": {
+    "monitor_index": 1,
+    "aspect_tolerance": 0.01,
+    "poll_interval_seconds": 0.05
+  },
+  "window": {
+    "process_name_prefix": "SilverPalaceClient",
+    "find_timeout_seconds": 15.0,
+    "settle_seconds": 0.4
+  },
+  "entry": {
+    "title": {
+      "template": "assets/signatures/workshop_title.png",
+      "roi": [0, 0, 700, 250],
+      "min_good_matches": 40
+    },
+    "start_button": {
+      "template": "assets/signatures/start_button.png",
+      "roi": [1900, 1150, 830, 386],
+      "min_good_matches": 30
+    },
+    "start_button_alternatives": [
+      {
+        "template": "assets/signatures/start_button_peak.png",
+        "roi": [1900, 1150, 830, 386],
+        "min_good_matches": 30
+      }
+    ],
+    "click": [2371, 1325]
+  },
+  "sift": {
+    "nfeatures": 1000,
+    "contrast_threshold": 0.02,
+    "edge_threshold": 10.0,
+    "ratio_test": 0.75
+  },
+  "target_slots": [
+    [225, 330, 135, 135],
+    [360, 330, 150, 135],
+    [515, 330, 145, 135],
+    [660, 330, 145, 135]
+  ],
+  "target_matching": {
+    "min_good_matches": 25,
+    "min_margin": 8,
+    "upscale": 2.0
+  },
+  "selection_marker": {
+    "right_inset": 52,
+    "top_offset": 3,
+    "width": 48,
+    "height": 48,
+    "min_p90": 190,
+    "click_confirm_timeout_seconds": 1.0
+  },
+  "steps": [
+    {
+      "name": "step1",
+      "title": "咖啡豆&杯型",
+      "signature": {
+        "template": "assets/signatures/step1.png",
+        "roi": [2000, 180, 680, 1320],
+        "min_good_matches": 45
+      },
+      "action": "match_and_advance",
+      "advance_key": "space",
+        "wait_for": "step2",
+        "transition_timeout_seconds": 10.0,
+        "required_categories": ["bean"],
+        "next_row_target_slots": [
+          [225, 540, 135, 135],
+          [360, 540, 150, 135],
+          [515, 540, 145, 135],
+          [660, 540, 145, 135]
+        ],
+        "candidates": [
+        {
+          "name": "果香型",
+          "category": "bean",
+          "rect": [2050, 292, 178, 220],
+          "click": [2139, 402]
+        },
+        {
+          "name": "酒香型",
+          "category": "bean",
+          "rect": [2253, 292, 183, 220],
+          "click": [2345, 402]
+        },
+        {
+          "name": "木香型",
+          "category": "bean",
+          "rect": [2458, 292, 180, 220],
+          "click": [2548, 402]
+        },
+        {
+          "name": "小杯",
+          "category": "cup",
+          "rect": [2043, 590, 184, 248],
+          "click": [2135, 714]
+        },
+        {
+          "name": "中杯",
+          "category": "cup",
+          "rect": [2248, 590, 189, 248],
+          "click": [2342, 714]
+        },
+        {
+          "name": "大杯",
+          "category": "cup",
+          "rect": [2453, 590, 184, 248],
+          "click": [2545, 714]
+        }
+      ]
+    },
+    {
+      "name": "step2",
+      "title": "配料选择",
+      "signature": {
+        "template": "assets/signatures/step2.png",
+        "roi": [2000, 180, 680, 1320],
+        "min_good_matches": 55
+      },
+      "action": "match_and_advance",
+      "target_slots": [
+        [360, 325, 150, 150],
+        [515, 325, 145, 150],
+        [660, 325, 145, 150]
+      ],
+      "required_categories": [],
+      "candidates": [
+        {
+          "name": "牛奶",
+          "category": "base",
+          "rect": [2045, 300, 180, 210],
+          "click": [2139, 405]
+        },
+        {
+          "name": "冰块",
+          "category": "base",
+          "rect": [2250, 300, 185, 210],
+          "click": [2344, 405]
+        },
+        {
+          "name": "热水",
+          "category": "base",
+          "rect": [2455, 300, 180, 210],
+          "click": [2547, 405]
+        },
+        {
+          "name": "经典香草",
+          "category": "syrup",
+          "rect": [2045, 620, 180, 210],
+          "click": [2139, 720]
+        },
+        {
+          "name": "馥郁榛果",
+          "category": "syrup",
+          "rect": [2250, 620, 185, 210],
+          "click": [2344, 720]
+        },
+    {
+      "name": "琥珀焦糖",
+      "category": "syrup",
+      "rect": [2455, 620, 180, 210],
+      "click": [2547, 720]
+    },
+    {
+      "name": "雪顶",
+      "category": "topping",
+      "rect": [2045, 940, 180, 210],
+      "click": [2139, 1045]
+    }
+  ],
+      "advance_key": "space",
+      "wait_for": "end",
+      "transition_timeout_seconds": 25.0
+    },
+    {
+      "name": "step3",
+      "title": "布粉",
+      "signature": {
+        "template": "assets/signatures/step3.png",
+        "roi": [2300, 1190, 350, 300],
+        "min_good_matches": 80
+      },
+      "action": "hold_to_target",
+      "advance_key": "space",
+      "wait_for": "step1",
+      "transition_timeout_seconds": 10.0,
+      "hold_control": {
+        "bar": [1796, 405, 40, 720],
+        "target_line_threshold": 60,
+        "fill_threshold": 90,
+        "release_lead_pixels": 12,
+        "max_hold_seconds": 5.0
+      }
+    },
+    {
+      "name": "step4",
+      "title": "牛奶打发",
+      "signature": {
+        "template": "assets/signatures/step4.png",
+        "roi": [2300, 1190, 350, 300],
+        "min_good_matches": 80
+      },
+      "action": "timed_press",
+      "advance_key": "space",
+      "wait_for": "step1",
+      "transition_timeout_seconds": 20.0,
+      "timing_control": {
+        "arrow_template": "assets/signatures/step4-arrow.png",
+        "arrow_roi": [1680, 340, 150, 830],
+        "arrow_match_threshold": 0.85,
+        "arrow_mask_value_min": 165,
+        "arrow_mask_saturation_max": 90,
+        "bar": [1796, 405, 40, 720],
+        "target_brightness_threshold": 175,
+        "arrow_hit_margin_pixels": 4,
+        "min_press_interval_seconds": 0.12,
+        "target_change_pixels": 15,
+        "max_step_seconds": 60.0,
+        "signature_miss_frames": 2
+      }
+    }
+  ],
+  "end": {
+    "template": "assets/signatures/end.png",
+    "roi": [900, 0, 1000, 440],
+    "min_good_matches": 150
+  }
+}
