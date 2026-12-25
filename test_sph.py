@@ -2302,6 +2302,34 @@ class GiftTests(unittest.TestCase):
         got = gift.tiles(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
         self.assertEqual([(t.tier, t.heart) for t in got], [('gold', True), ('purple', False), ('blue', False), ('', False)])
 
+    def test_post_shop_talks_directly_without_reopening_partner(self):
+        world = GiftWorld([('gold', GiftWorld.GOLD)])
+        # 模拟实机：退出商店回到大世界后，人物仍站在同谋面前，「对话」就在眼前
+        world.screens['world'] = lambda w: WORLD + ([word('互动', 720, 350), word('对话', 720, 401)] if w.bought else [])
+        world.rules[('world', 'f')] = 'words'
+        done = self.go(world)
+        self.assertEqual((done.status, done.message, world.bought), (Status.OK, '送出 3 份，补买花了 20000 古董币', 2))
+        self.assertEqual(world.count('赠礼'), 1)
+
+    def test_quota_parses_bonus_and_send_trusts_exact_shared_drop(self):
+        # 1) quota 解析 (+1) 额外额度
+        bonus_page = page(word('3/3(+1)', 1190, 505, 80), word('今日可赠送:9', 1200, 535, 80))
+        self.assertEqual(gift.quota(bonus_page), (4, 9))
+        zero_page = page(word('0/3(+0)', 1190, 505, 80), word('今日可赠送:6', 1200, 535, 80))
+        self.assertEqual(gift.quota(zero_page), (0, 6))
+
+        # 2) 送出 3 个后合计准确 9->6，单人显示 3->1（如 (+1) 额外额度或 0 误读成 1），按合计确认送成
+        world = GiftWorld([('gold', GiftWorld.GOLD)] * 3)
+
+        def shared_exact(w):
+            w.lefts['阿芙'], w.shared, w.chosen = 1, 6, None
+            w.cheer = '阿芙默契度+1200'
+            w.now = 'office'
+
+        world.rules[('bag', '赠送')] = shared_exact
+        done = self.go(world)
+        self.assertEqual((done.status, done.uncertain, done.message), (Status.OK, False, '送出 3 份'))
+
 
 class HelperTests(unittest.TestCase):
     GOAL = [word('雾都疑云', 120, 170, 90), word('前往码头和守卫交谈', 170, 198, 200)]

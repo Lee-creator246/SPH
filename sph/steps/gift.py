@@ -145,8 +145,9 @@ def tiles(image: np.ndarray) -> list[Tile]:
 
 
 def quota(page: Page) -> tuple[int, int] | None:
-    """（这个人今天还能收几份，今天合计还能送几份）。"""
-    left = number(page, LEFT_TODAY, r'^([0-3])[/7|f+][3了](?!\d)')   # 斜杠常认成 7
+    """（这个人今天还能收几份含额外额度，今天合计还能送几份）。"""
+    bonus = number(page, LEFT_TODAY, r'^([0-3])[/7|f+][3了][（(]\+(\d{1,2})[)）]')
+    left = (bonus[0] + bonus[1],) if bonus else number(page, LEFT_TODAY, r'^([0-3])[/7|f+][3了](?!\d)')
     shared = number(page, SHARED, r'[赠鹏][送递]:?(\d{1,2})$')
     return (left[0], shared[0]) if left and shared and shared[0] <= 12 else None
 
@@ -547,13 +548,17 @@ class Giver:
             self.note(f'{name} 今天收满了，没能再打开赠礼页核对份数')
         if after is None:
             raise Stuck(f'送了「{item}」以后，没读到今天还能送几份')
-        if (left - after[1][0], shared - after[1][1]) != (count, count):        # 不算送成，这样不会自动再送一次
-            raise Stuck(f'送「{item}」后，今天的份数从 {left}（合计 {shared}）变成 {after[1][0]}（合计 {after[1][1]}），对不上，先停下')
+        after_left, after_shared = after[1]
+        left_delta, shared_delta = left - after_left, shared - after_shared
+        if shared_delta != count or not (0 < left_delta <= count):        # 不算送成，这样不会自动再送一次
+            raise Stuck(f'送「{item}」后，今天的份数从 {left}（合计 {shared}）变成 {after_left}（合计 {after_shared}），对不上，先停下')
+        if left_delta != count:
+            self.note(f'{name}：合计份数已准确扣减 {count}（{shared}→{after_shared}），单人显示 {left}→{after_left}，按合计确认送成')
         game.paid('gifts', count)
         self.sent += count
-        self.shared = after[1][1]
+        self.shared = after_shared
         self.got[item] = max(0, self.got[item] - count)
-        self.note(f'{name} 收下 {count} 个「{item}」，今天还能收 {after[1][0]} 份')
+        self.note(f'{name} 收下 {count} 个「{item}」，今天还能收 {after_left} 份')
         return count
 
     def need(self) -> int:
@@ -562,7 +567,7 @@ class Giver:
         if got is None:
             raise Stuck('没读到今天还能送几份')
         left, self.shared = got[1]
-        return max(0, min(self.each - (EACH - left), self.shared))
+        return max(0, min(self.each - max(0, EACH - left), left, self.shared))
 
     def give(self, name: str) -> None:
         """有就先送；还差几份就去买几个，回来接着送。"""
@@ -572,7 +577,15 @@ class Giver:
         need = self.hand_over(name, self.need())
         if not need or not self.restock(name, need):
             return
-        if not self.open_bag(name):
+        # 退出商店后人物仍站在该同谋面前，直接对话；若面前没有「对话」再回侧写重开
+        reopened = False
+        if self.game.wait(lambda p: pages.recognize(p) == 'gift_visitor' or '对话' in self.prompts(p), 2.):
+            try:
+                self.talk(name)
+                reopened = True
+            except Stuck:
+                reopened = False
+        if not reopened and not self.open_bag(name):
             raise NeedUser(f'给 {name} 买好了礼物，但没能再打开赠礼页，先停下')
         self.hand_over(name, min(need, self.need()))
         if self.got.total():
@@ -616,7 +629,7 @@ class Giver:
             self.shop_why = str(error)
             self.short.append(name)
             self.note(f'商店没走通（{error}）')
-        self.leave()
+        self.game.home()
         return self.got.total() > 0
 
     @staticmethod
