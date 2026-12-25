@@ -41,6 +41,13 @@ class UpdaterTest(unittest.TestCase):
         self.assertFalse(updater.is_newer('0.9.9', '1.0.0'))
         self.assertFalse(updater.is_newer('invalid', '1.0.0'))
 
+        # 官方 X.YZ 版本号顺序：1.0.0 < 1.01 < 1.02 < 1.09 < 1.10 < 1.12 < 1.20 < 2.00
+        chain = ('1.0.0', '1.01', '1.02', '1.09', '1.10', '1.12', '1.20', '2.00')
+        for older, newer in zip(chain, chain[1:]):
+            self.assertTrue(updater.is_newer(newer, older), f'expected {newer} > {older}')
+            self.assertFalse(updater.is_newer(older, newer), f'expected {older} not > {newer}')
+            self.assertFalse(updater.is_newer(newer, newer), f'expected {newer} not > {newer}')
+
     def test_check_updates_available(self):
         payload = json.dumps({
             'tag_name': 'v1.2.0',
