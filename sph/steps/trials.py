@@ -13,7 +13,7 @@ from ..game import Game, Stuck
 from ..reading import Box, Page, Word, closeup
 from .rewards import is_on, open_roam
 
-SIDE: Box = (160, 220, 355, 640)            # 左边的分类
+SIDE: Box = (40, 180, 345, 680)             # 左边的分类（含日常筹备～重案回顾）
 CARDS: Box = (350, 190, 1270, 620)          # 右边的副本
 GROUPS = {
     '日常筹备': ('资金筹集', '实战锻炼', '动机分析'),
@@ -69,11 +69,17 @@ def weekly_left(page: Page) -> int | None:
 
 
 def open_trials(game: Game) -> None:
+    """直接打开「历练」：按 F2 进待办事项，如果已经在历练就直接用，不再绕去「城中漫游」。"""
     now = game.where()[0]
     if now == 'trials':
         return
     if now not in ('roam', 'todo'):
-        open_roam(game)
+        game.home()
+        game.until(lambda page: game.tap('f2'),
+                   lambda page: pages.recognize(page) in ('todo', 'trials', 'roam'),
+                   '打开待办事项')
+        if game.where()[0] == 'trials':
+            return
     game.press_word('历练$', (345, 130, 540, 185), is_on('trials'), '切到「历练」')
 
 
@@ -98,6 +104,9 @@ def _group_visible(page: Page, group: str) -> bool:
     names = GROUPS.get(group, ())
     if not names:
         return True
+    # 停在「培养目标」页时可能也会出现「实战锻炼」，必须确认不是培养目标页
+    if page.has('培养还需获取资源|更换培养目标', (350, 160, 1270, 710)):
+        return False
     candidates = [w for w in page.all('.', CARDS) if w.text != '前往']
     for n in names:
         if any(w.text == n or n in w.text for w in candidates) or pick(candidates, n) is not None:
@@ -113,11 +122,12 @@ def open_card(game: Game, group: str, name: str) -> None:
     for _ in range(3):
         if game.wait(tab, 3.):
             game.hit(tab)
-            game.pause_for(.4)
-            if game.wait(lambda page: _group_visible(page, group), 1.5):
+            game.pause_for(.5)
+            if game.wait(lambda page: _group_visible(page, group), 2.):
                 break
         else:
-            break
+            game.scroll((200, 420), -3)
+            game.pause_for(.3)
 
     def try_click() -> bool:
         if game.wait(lambda page: card_button(page, name, tall), 2.):
