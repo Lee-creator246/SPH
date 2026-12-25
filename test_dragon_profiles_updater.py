@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import threading
 import unittest
 from urllib import error as url_error
+import zipfile
 
 from dragon import paths, prefs as prefs_store, store, updater
 from dragon.profiles import DEFAULT_PROFILE, ProfileManager, sanitize_data, validate_name
@@ -117,6 +118,154 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0].status, 'update_available')
         self.assertEqual(got[0].latest_version, '1.1.0')
+
+    def test_asset_and_patch_selection_and_best_download(self):
+        payload = json.dumps({
+            'tag_name': 'v1.02',
+            'body': '新增自动更新',
+            'html_url': 'https://github.com/Lee-creator246/SPH/releases/tag/v1.02',
+            'assets': [
+                {
+                    'name': 'SPH-v1.02.zip',
+                    'size': 25_000_000,
+                    'browser_download_url': 'https://github.com/Lee-creator246/SPH/releases/download/v1.02/SPH-v1.02.zip',
+                },
+                {
+                    'name': 'SPH-v1.02-patch.zip',
+                    'size': 2_500_000,
+                    'browser_download_url': 'https://github.com/Lee-creator246/SPH/releases/download/v1.02/SPH-v1.02-patch.zip',
+                },
+                {
+                    'name': 'SPH-evil-patch.zip',
+                    'size': 100,
+                    'browser_download_url': 'https://evil.example/SPH-evil-patch.zip',
+                },
+            ],
+        })
+        res = updater.check_updates('1.01', opener=lambda req, timeout=5: _FakeResponse(payload))
+        self.assertEqual(res.status, 'update_available')
+        self.assertEqual(res.patch_name, 'SPH-v1.02-patch.zip')
+        self.assertEqual(res.patch_size, 2_500_000)
+        self.assertEqual(res.asset_name, 'SPH-v1.02.zip')
+        self.assertEqual(res.asset_size, 25_000_000)
+        self.assertEqual(res.best_download()[0], 'SPH-v1.02-patch.zip')
+
+        # 没有 patch 时回退到完整 zip
+        payload_full_only = json.dumps({
+            'tag_name': 'v1.02',
+            'assets': [
+                {
+                    'name': 'SPH-v1.02.zip',
+                    'size': 12_000_000,
+                    'browser_download_url': 'https://objects.githubusercontent.com/sph/SPH-v1.02.zip',
+                },
+            ],
+        })
+        res2 = updater.check_updates('1.01', opener=lambda req, timeout=5: _FakeResponse(payload_full_only))
+        self.assertEqual(res2.patch_url, '')
+        self.assertEqual(res2.best_download(), ('SPH-v1.02.zip', 'https://objects.githubusercontent.com/sph/SPH-v1.02.zip', 12_000_000))
+
+    def _make_zip_bytes(self, entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name, content in entries.items():
+                zf.writestr(name, content)
+        return buf.getvalue()
+
+    def test_download_update_streams_verifies_zip_and_rejects_untrusted(self):
+        raw_zip = self._make_zip_bytes({'app/dragon/version.py': b"VERSION = '1.02'\n", 'app/sph/__init__.py': b''})
+        url = 'https://github.com/Lee-creator246/SPH/releases/download/v1.02/SPH-v1.02-patch.zip'
+        progress = []
+
+        class _BytesResp:
+            def __init__(self, data: bytes):
+                self._buf = io.BytesIO(data)
+                self.headers = {'Content-Length': str(len(data))}
+
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        with TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'updates' / 'SPH-v1.02-patch.zip'
+            saved = updater.download_update(
+                url,
+                dest,
+                on_progress=lambda d, t: progress.append((d, t)),
+                opener=lambda req, timeout=30: _BytesResp(raw_zip),
+            )
+            self.assertEqual(saved, dest)
+            self.assertTrue(dest.is_file())
+            self.assertTrue(zipfile.is_zipfile(dest))
+            self.assertTrue(progress)
+            self.assertEqual(progress[-1], (len(raw_zip), len(raw_zip)))
+
+            # 非官方域名拒绝下载
+            with self.assertRaises(ValueError):
+                updater.download_update('https://evil.example/SPH-v1.02.zip', Path(tmp) / 'bad.zip')
+
+            # 损坏的非 zip 文件拒绝并清理 .part
+            corrupt_dest = Path(tmp) / 'corrupt.zip'
+            with self.assertRaises(ValueError):
+                updater.download_update(url, corrupt_dest, opener=lambda req, timeout=30: _BytesResp(b'not a zip'))
+            self.assertFalse(corrupt_dest.exists())
+            self.assertFalse(corrupt_dest.with_name('corrupt.zip.part').exists())
+
+    def test_extract_update_payload_roots_and_zip_slip_protection(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) SPH-v1.02/app/... 结构
+            nested_zip = root / 'nested.zip'
+            nested_zip.write_bytes(self._make_zip_bytes({
+                'SPH-v1.02/SPH.exe': b'MZ',
+                'SPH-v1.02/app/dragon/version.py': b"VERSION = '1.02'\n",
+                'SPH-v1.02/app/sph/__init__.py': b'',
+            }))
+            detected = updater.extract_update(nested_zip, root / 'stage1')
+            self.assertEqual(detected.name, 'SPH-v1.02')
+            self.assertTrue((detected / 'app' / 'dragon' / 'version.py').is_file())
+
+            # 2) 顶层平铺 dragon/ + sph/ 结构
+            flat_zip = root / 'flat.zip'
+            flat_zip.write_bytes(self._make_zip_bytes({
+                'dragon/version.py': b"VERSION = '1.02'\n",
+                'sph/__init__.py': b'',
+            }))
+            detected_flat = updater.extract_update(flat_zip, root / 'stage2')
+            self.assertTrue((detected_flat / 'dragon' / 'version.py').is_file())
+
+            # 3) Zip-Slip 路径穿越拦截
+            evil_zip = root / 'evil.zip'
+            evil_zip.write_bytes(self._make_zip_bytes({'../escape.txt': b'pwned'}))
+            with self.assertRaises(ValueError):
+                updater.extract_update(evil_zip, root / 'stage3')
+            self.assertFalse((root / 'escape.txt').exists())
+
+    def test_build_updater_script_preserves_keep_dirs_and_dry_run_launch(self):
+        with TemporaryDirectory() as tmp:
+            inst = Path(tmp) / 'SilverPalaceHelper'
+            (inst / 'app').mkdir(parents=True)
+            (inst / 'SPH.exe').write_bytes(b'OLD')
+            zip_path = Path(tmp) / 'SPH-v1.02-patch.zip'
+            zip_path.write_bytes(self._make_zip_bytes({
+                'SPH-v1.02/SPH.exe': b'NEW',
+                'SPH-v1.02/app/dragon/version.py': b"VERSION = '1.02'\n",
+                'SPH-v1.02/app/sph/__init__.py': b'',
+            }))
+
+            script_path = updater.launch_updater(zip_path, install_dir=inst, pid=4242, relaunch=True, dry_run=True)
+            self.assertEqual(script_path, inst / 'runtime' / 'apply_update.bat')
+            self.assertTrue(script_path.is_file())
+            text = script_path.read_text(encoding='utf-8')
+            self.assertIn('4242', text)
+            self.assertIn('/XD config state logs runtime cache', text)
+            self.assertIn('SPH.exe', text)
+            self.assertIn('start ""', text)
 
 
 class ProfilesTest(unittest.TestCase):

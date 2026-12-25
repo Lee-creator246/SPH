@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import re
+import threading
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFrame, QWidget
 from qfluentwidgets import FluentIcon as Icon
 
-from . import paths, skin, version
+from . import paths, skin, updater, version
 from .i18n import t
 from .kit import Button, Choice, Glyph, caption, colors, font, label, layout, rule, scroll, surface
 
@@ -35,10 +36,15 @@ def releases() -> list[tuple[str, str]]:
 
 
 class AboutPage(QWidget):
+    _dl_progress = Signal(int, int)
+    _dl_done = Signal(object, str)
+
     def __init__(self, window):
         super().__init__()
         self.window_ = window
         self._release_url = ''
+        self._download_info = ('', '', 0)
+        self._downloading = False
         self._last_update_result = None
         self._credit_rows: list[tuple[object, object, str, str]] = []
         outer = layout(self, margins=(16, 14, 16, 14))
@@ -74,6 +80,10 @@ class AboutPage(QWidget):
         banner_texts.addWidget(self.update_banner_title)
         banner_texts.addWidget(self.update_banner_notes)
         banner_row.addLayout(banner_texts, 1)
+        self.download_update_btn = Button('secondary', t('settings.update.install_btn'), Icon.DOWNLOAD, self.download_and_update, 30)
+        self.download_update_btn.setAccessibleName(t('settings.update.install_btn'))
+        self.download_update_btn.hide()
+        banner_row.addWidget(self.download_update_btn, 0, Qt.AlignVCenter)
         self.open_release_btn = Button('secondary', t('about.open_release'), Icon.LINK, self.open_release_page, 30)
         self.open_release_btn.setAccessibleName(t('about.open_release'))
         banner_row.addWidget(self.open_release_btn, 0, Qt.AlignVCenter)
@@ -81,6 +91,8 @@ class AboutPage(QWidget):
         box.addWidget(self.update_banner)
         box.addSpacing(8)
         window.update_checked.connect(self._on_update_result)
+        self._dl_progress.connect(self._on_download_progress)
+        self._dl_done.connect(self._on_download_done)
 
         box, self.notice_title = self.section(t('about.notice.title'))
         self.notice_lead = label(t('about.notice.lead'), 14, True, wrap=True)
@@ -134,6 +146,8 @@ class AboutPage(QWidget):
         self.intro_lbl.setText(t('about.intro'))
         self.check_update_btn.setText(t('settings.update.check_btn'))
         self.check_update_btn.setAccessibleName(t('settings.update.check_btn'))
+        self.download_update_btn.setText(t('settings.update.install_btn'))
+        self.download_update_btn.setAccessibleName(t('settings.update.install_btn'))
         self.open_release_btn.setText(t('about.open_release'))
         self.open_release_btn.setAccessibleName(t('about.open_release'))
         self.notice_title.setText(t('about.notice.title'))
@@ -158,23 +172,83 @@ class AboutPage(QWidget):
 
     def _on_update_result(self, result):
         self._last_update_result = result
-        self.check_update_btn.setEnabled(True)
+        self.check_update_btn.setEnabled(not self._downloading)
         if result.status == 'update_available':
             self._release_url = result.html_url
+            self._download_info = result.best_download() if hasattr(result, 'best_download') else ('', '', 0)
             self.update_status_lbl.setText(t('about.update.short_available', latest=result.latest_version))
             self.update_banner_title.setText(
                 t('settings.update.available', latest=result.latest_version, current=result.current_version))
             summary = result.notes.splitlines()[0].strip() if result.notes else t('about.update.default_notes')
             self.update_banner_notes.setText(summary)
+            self.download_update_btn.setVisible(bool(self._download_info[1]))
             self.update_banner.show()
         elif result.status == 'up_to_date':
             self._release_url = ''
+            self._download_info = ('', '', 0)
+            self.download_update_btn.hide()
             self.update_status_lbl.setText(t('about.update.up_to_date', current=result.current_version))
             self.update_banner.hide()
         else:
             self._release_url = ''
+            self._download_info = ('', '', 0)
+            self.download_update_btn.hide()
             self.update_status_lbl.setText(result.error or t('settings.update.failed'))
             self.update_banner.hide()
+
+    def download_and_update(self):
+        name, url, size = self._download_info
+        if not url or self._downloading:
+            return
+        self._downloading = True
+        self.download_update_btn.setEnabled(False)
+        self.check_update_btn.setEnabled(False)
+        dest = paths.HOME / 'runtime' / 'updates' / (name or 'SPH-update.zip')
+
+        def _worker():
+            try:
+                saved = updater.download_update(
+                    url,
+                    dest,
+                    expected_size=size,
+                    on_progress=lambda d, tot: self._dl_progress.emit(d, tot),
+                )
+                self._dl_done.emit(saved, '')
+            except Exception as exc:
+                self._dl_done.emit(None, str(exc))
+
+        threading.Thread(target=_worker, name='sph-update-dl', daemon=True).start()
+
+    def _on_download_progress(self, downloaded: int, total: int):
+        done_mb = f'{downloaded / (1024 * 1024):.1f}'
+        if total > 0:
+            total_mb = f'{total / (1024 * 1024):.1f}'
+            self.update_status_lbl.setText(t('settings.update.downloading', done=done_mb, total=total_mb))
+        else:
+            self.update_status_lbl.setText(t('settings.update.downloading_unknown', done=done_mb))
+
+    def _on_download_done(self, saved_path, err: str):
+        self._downloading = False
+        if err or saved_path is None:
+            self.download_update_btn.setEnabled(True)
+            self.check_update_btn.setEnabled(True)
+            self.update_status_lbl.setText(t('settings.update.download_failed', error=err or ''))
+            return
+        inst_dir, exe = updater.detect_install_dir()
+        if exe is not None and str(saved_path).lower().endswith('.zip'):
+            try:
+                updater.launch_updater(saved_path, install_dir=inst_dir, relaunch=True)
+            except Exception as exc:
+                self.download_update_btn.setEnabled(True)
+                self.check_update_btn.setEnabled(True)
+                self.update_status_lbl.setText(t('settings.update.download_failed', error=str(exc)))
+                return
+            self.update_status_lbl.setText(t('settings.update.applying'))
+            self.window_.close()
+        else:
+            self.download_update_btn.setEnabled(True)
+            self.check_update_btn.setEnabled(True)
+            self.update_status_lbl.setText(t('settings.update.downloaded_dev', path=saved_path))
 
     def open_release_page(self):
         if self._release_url:
